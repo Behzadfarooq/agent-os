@@ -55,6 +55,9 @@ pub enum PythonVfsRpcMethod {
     Stat,
     ReadDir,
     Mkdir,
+    Delete,
+    Rename,
+    Chmod,
     HttpRequest,
     DnsLookup,
     SubprocessRun,
@@ -68,6 +71,9 @@ impl PythonVfsRpcMethod {
             "fsStat" => Some(Self::Stat),
             "fsReaddir" => Some(Self::ReadDir),
             "fsMkdir" => Some(Self::Mkdir),
+            "fsDelete" => Some(Self::Delete),
+            "fsRename" => Some(Self::Rename),
+            "fsChmod" => Some(Self::Chmod),
             "httpRequest" => Some(Self::HttpRequest),
             "dnsLookup" => Some(Self::DnsLookup),
             "subprocessRun" => Some(Self::SubprocessRun),
@@ -83,6 +89,8 @@ pub struct PythonVfsRpcRequest {
     pub path: String,
     pub content_base64: Option<String>,
     pub recursive: bool,
+    pub destination_path: Option<String>,
+    pub mode: Option<u32>,
     pub url: Option<String>,
     pub http_method: Option<String>,
     pub headers: BTreeMap<String, String>,
@@ -145,6 +153,10 @@ struct PythonVfsBridgeRequestWire {
     content_base64: Option<String>,
     #[serde(default)]
     recursive: bool,
+    #[serde(default, rename = "destinationPath")]
+    destination_path: Option<String>,
+    #[serde(default)]
+    mode: Option<u32>,
     #[serde(default)]
     url: Option<String>,
     #[serde(default, rename = "httpMethod")]
@@ -199,6 +211,7 @@ pub struct StartPythonExecutionRequest {
     pub file_path: Option<PathBuf>,
     pub env: BTreeMap<String, String>,
     pub cwd: PathBuf,
+    pub argv: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -925,6 +938,9 @@ fn build_python_internal_env(
     } else {
         internal_env.remove(PYTHON_FILE_ENV);
     }
+    if let Ok(argv_json) = serde_json::to_string(&request.argv) {
+        internal_env.insert(String::from("AGENT_OS_PYTHON_ARGV"), argv_json);
+    }
 
     internal_env
 }
@@ -1069,6 +1085,8 @@ fn parse_python_bridge_sync_rpc_request(
         env: wire.env,
         shell: wire.shell,
         max_buffer: wire.max_buffer,
+        destination_path: wire.destination_path,
+        mode: wire.mode,
     })
 }
 

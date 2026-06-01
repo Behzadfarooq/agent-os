@@ -689,9 +689,10 @@ where
                             ))
                         })?;
                     vm.kernel
-                        .write_file(&path, bytes)
-                        .map(|()| PythonVfsRpcResponsePayload::Empty)
-                        .map_err(kernel_error)
+                        .write_file(&path, bytes.clone())
+                        .map_err(kernel_error)?;
+                    mirror_guest_file_write_to_shadow(vm, &path, &bytes)?;
+                    Ok(PythonVfsRpcResponsePayload::Empty)
                 }
                 PythonVfsRpcMethod::Stat => vm
                     .kernel
@@ -710,11 +711,53 @@ where
                     .read_dir(&path)
                     .map(|entries| PythonVfsRpcResponsePayload::ReadDir { entries })
                     .map_err(kernel_error),
-                PythonVfsRpcMethod::Mkdir => vm
-                    .kernel
-                    .mkdir(&path, request.recursive)
-                    .map(|()| PythonVfsRpcResponsePayload::Empty)
-                    .map_err(kernel_error),
+                PythonVfsRpcMethod::Mkdir => {
+                    vm.kernel
+                        .mkdir(&path, request.recursive)
+                        .map_err(kernel_error)?;
+                    mirror_guest_directory_write_to_shadow(vm, &path)?;
+                    Ok(PythonVfsRpcResponsePayload::Empty)
+                }
+                PythonVfsRpcMethod::Delete => {
+                    // Try file removal first; fall back to directory removal so
+                    // python's os.remove() AND os.rmdir() both bridge correctly.
+                    let removed_file = vm.kernel.remove_file(&path);
+                    let result = if removed_file.is_ok() {
+                        Ok(())
+                    } else {
+                        vm.kernel.remove_dir(&path).map_err(kernel_error)
+                    };
+                    result?;
+                    remove_guest_shadow_path(vm, &path)?;
+                    Ok(PythonVfsRpcResponsePayload::Empty)
+                }
+                PythonVfsRpcMethod::Rename => {
+                    let destination = request.destination_path.as_deref().ok_or_else(|| {
+                        SidecarError::InvalidState(format!(
+                            "python VFS fsRename for {} requires destinationPath",
+                            path
+                        ))
+                    })?;
+                    let destination = normalize_python_vfs_rpc_path(destination)?;
+                    vm.kernel
+                        .rename(&path, &destination)
+                        .map_err(kernel_error)?;
+                    rename_guest_shadow_path(vm, &path, &destination)?;
+                    Ok(PythonVfsRpcResponsePayload::Empty)
+                }
+                PythonVfsRpcMethod::Chmod => {
+                    let mode = request.mode.ok_or_else(|| {
+                        SidecarError::InvalidState(format!(
+                            "python VFS fsChmod for {} requires mode",
+                            path
+                        ))
+                    })?;
+                    vm.kernel
+                        .chmod(&path, mode)
+                        .map_err(kernel_error)?;
+                    mirror_guest_chmod_to_shadow(vm, &path, mode)?;
+                    Ok(PythonVfsRpcResponsePayload::Empty)
+                }
                 PythonVfsRpcMethod::HttpRequest
                 | PythonVfsRpcMethod::DnsLookup
                 | PythonVfsRpcMethod::SubprocessRun => {
@@ -1126,15 +1169,43 @@ pub(crate) fn service_javascript_fs_sync_rpc(
                     if recursive {
                         ensure_mapped_runtime_parent_dirs(&mapped_host, "fs.mkdir")?;
                         let parent = open_mapped_runtime_parent_beneath(&mapped_host, "fs.mkdir")?;
-                        fs::create_dir(mapped_runtime_parent_child_path(&parent)).map_err(
-                            |error| {
-                                SidecarError::Io(format!(
+                        let target = mapped_runtime_parent_child_path(&parent);
+                        // Node's fs.mkdirSync({recursive: true}) is idempotent:
+                        // succeed if the directory already exists. Without this,
+                        // the Claude SDK crashes during init when mkdir'ing
+                        // /home/user (already created by VM bootstrap).
+                        match fs::create_dir(&target) {
+                            Ok(()) => {}
+                            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                                // Verify it's actually a directory (idempotent
+                                // mkdir should ONLY succeed if the existing
+                                // entry is a directory).
+                                match fs::metadata(&target) {
+                                    Ok(metadata) if metadata.is_dir() => {}
+                                    Ok(_) => {
+                                        return Err(SidecarError::Io(format!(
+                                            "mapped guest path {} -> {} exists but is not a directory",
+                                            path,
+                                            target.display()
+                                        )));
+                                    }
+                                    Err(meta_error) => {
+                                        return Err(SidecarError::Io(format!(
+                                            "failed to stat mapped guest path {} -> {}: {meta_error}",
+                                            path,
+                                            target.display()
+                                        )));
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                return Err(SidecarError::Io(format!(
                                     "failed to create mapped guest directory {} -> {}: {error}",
                                     path,
-                                    parent.host_path.join(&parent.child_name).display()
-                                ))
-                            },
-                        )?;
+                                    target.display()
+                                )));
+                            }
+                        }
                     } else {
                         let parent = open_mapped_runtime_parent_beneath(&mapped_host, "fs.mkdir")?;
                         fs::create_dir(mapped_runtime_parent_child_path(&parent)).map_err(

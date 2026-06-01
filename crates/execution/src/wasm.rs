@@ -2410,9 +2410,13 @@ if (typeof globalThis !== "undefined" && typeof globalThis.__agentOsWasiModule =
         return {{ error: __agentOsWasiErrnoBadf }};
       }}
       const target = this._readString(pathPtr, pathLen);
+      const __cwd =
+        typeof this.env?.PWD === "string" && this.env.PWD.startsWith("/")
+          ? __agentOsPath().posix.normalize(this.env.PWD)
+          : baseGuestPath;
       const guestPath = target.startsWith("/")
         ? __agentOsPath().posix.normalize(target)
-        : __agentOsPath().posix.resolve(baseGuestPath, target);
+        : __agentOsPath().posix.resolve(__cwd, target);
       const hostPath = this._resolveHostPathForGuestPath(guestPath);
       if (typeof hostPath !== "string") {{
         return {{ error: __agentOsWasiErrnoNoent }};
@@ -3105,20 +3109,28 @@ if (typeof globalThis !== "undefined" && typeof globalThis.__agentOsWasiModule =
           return __agentOsWasiErrnoBadf;
         }}
         const target = this._readString(pathPtr, pathLen);
+        // Resolve relative paths against the process cwd (PWD), POSIX-style.
+        // WASI's default dir fd is the preopen root, but coreutils expect
+        // cwd-relative paths; we still confine to the preopen via __suffix.
+        const __cwd =
+          typeof this.env?.PWD === "string" && this.env.PWD.startsWith("/")
+            ? __agentOsPath().posix.normalize(this.env.PWD)
+            : baseGuestPath;
         const guestPath = target.startsWith("/")
           ? __agentOsPath().posix.normalize(target)
-          : __agentOsPath().posix.resolve(baseGuestPath, target);
+          : __agentOsPath().posix.resolve(__cwd, target);
         const baseHostPath = __agentOsPath().resolve(entry.hostPath);
-        const hostPath = __agentOsPath().resolve(baseHostPath, target);
-        const hostSuffix = __agentOsPath().relative(baseHostPath, hostPath);
+        const __suffix = __agentOsPath().posix.relative(baseGuestPath, guestPath);
         if (
-          hostPath !== baseHostPath &&
-          (hostSuffix === ".." ||
-            hostSuffix.startsWith(`..${{__agentOsPath().sep}}`) ||
-            __agentOsPath().isAbsolute(hostSuffix))
+          __suffix === ".." ||
+          __suffix.startsWith("../") ||
+          __agentOsPath().posix.isAbsolute(__suffix)
         ) {{
           return __agentOsWasiErrnoNoent;
         }}
+        const hostPath = __suffix
+          ? __agentOsPath().join(baseHostPath, ...__suffix.split("/"))
+          : baseHostPath;
         const requestedFlags = Number(oflags) >>> 0;
         const openDirectory = (requestedFlags & __agentOsWasiOpenDirectory) !== 0;
         const createOrTruncate =
@@ -4022,10 +4034,19 @@ fn wasm_guest_path_mappings(request: &StartWasmExecutionRequest) -> Vec<WasmGues
         push_wasm_guest_path_mapping(&mut mappings, String::from("/"), sandbox_root);
     }
     push_wasm_guest_path_mapping(&mut mappings, guest_cwd, request.cwd.clone());
+    // Stable /workspace mapping. Earlier code aliased /workspace to the
+    // per-execution request.cwd, which made vm.writeFile("/workspace/X")
+    // invisible to shell `cat /workspace/X` unless the caller explicitly
+    // passed cwd: "/workspace". Map /workspace to <sandbox_root>/workspace
+    // so kernel writes (which mirror via mirror_guest_file_write_to_shadow
+    // to vm.cwd/workspace) and shell reads see the same host directory.
+    let workspace_host_path = wasm_sandbox_root(&request.env)
+        .map(|root| root.join("workspace"))
+        .unwrap_or_else(|| request.cwd.clone());
     push_wasm_guest_path_mapping(
         &mut mappings,
         String::from("/workspace"),
-        request.cwd.clone(),
+        workspace_host_path,
     );
     mappings.sort_by(|left, right| right.guest_path.len().cmp(&left.guest_path.len()));
     mappings

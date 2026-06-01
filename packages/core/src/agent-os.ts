@@ -918,6 +918,7 @@ const KERNEL_POSIX_BOOTSTRAP_DIRS = [
 ] as const;
 
 const NODE_RUNTIME_BOOTSTRAP_COMMANDS = ["node", "npm", "npx"] as const;
+const PYTHON_RUNTIME_BOOTSTRAP_COMMANDS = ["python", "python3"] as const;
 const KERNEL_COMMAND_STUB = "#!/bin/sh\n# kernel command stub\n";
 const REPO_ROOT = fileURLToPath(new URL("../../..", import.meta.url));
 const SIDECAR_BINARY = join(REPO_ROOT, "target/debug/agent-os-sidecar");
@@ -1797,6 +1798,7 @@ export class AgentOs {
 				[
 					...collectBootstrapWasmCommands(preparedCommandDirs.commandDirs),
 					...NODE_RUNTIME_BOOTSTRAP_COMMANDS,
+					...PYTHON_RUNTIME_BOOTSTRAP_COMMANDS,
 					...toolBootstrapCommands,
 				],
 				buildOsInstructionsBootstrapEntries(options?.additionalInstructions),

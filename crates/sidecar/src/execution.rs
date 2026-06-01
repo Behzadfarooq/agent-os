@@ -2912,6 +2912,7 @@ where
                         file_path: python_file_path,
                         env: env.clone(),
                         cwd: resolved.host_cwd.clone(),
+                        argv: resolved.execution_args.clone(),
                     })
                     .map_err(python_error)?;
                 (ActiveExecution::Python(execution), env.clone())
@@ -4198,7 +4199,10 @@ where
             | PythonVfsRpcMethod::Write
             | PythonVfsRpcMethod::Stat
             | PythonVfsRpcMethod::ReadDir
-            | PythonVfsRpcMethod::Mkdir => {
+            | PythonVfsRpcMethod::Mkdir
+            | PythonVfsRpcMethod::Delete
+            | PythonVfsRpcMethod::Rename
+            | PythonVfsRpcMethod::Chmod => {
                 filesystem_handle_python_vfs_rpc_request(self, vm_id, process_id, request)
             }
             PythonVfsRpcMethod::HttpRequest => {
@@ -4668,6 +4672,82 @@ where
             });
         }
 
+        if is_python_runtime_command(&command) {
+            // Symmetric with the is_node_runtime_command branch below, but for
+            // the guest CHILD spawn path (e.g. `sh -c "cd X && python3 y.py"`).
+            // resolve_command_execution has the equivalent top-level branch;
+            // without this one, sh's python child falls through to the
+            // "command not found"/Bad-address path.
+            let mut iter = process_args.iter();
+            // Skip leading no-arg python flags we can safely ignore so
+            // `python -u script.py` works (Pyodide is already unbuffered;
+            // the others are inert for our exec).
+            while let Some(flag) = iter.clone().next() {
+                if matches!(
+                    flag.as_str(),
+                    "-u" | "-B" | "-E" | "-O" | "-OO" | "-s" | "-I" | "-q" | "-d"
+                ) {
+                    iter.next();
+                } else {
+                    break;
+                }
+            }
+            let first = iter.next();
+            let (entrypoint, execution_args) = match first.map(String::as_str) {
+                None => {
+                    return Err(SidecarError::InvalidState(String::from(
+                        "python REPL (no args) is not yet supported; use `python -c CODE` or `python script.py`",
+                    )));
+                }
+                Some("-c") => {
+                    let code = iter.next().cloned().ok_or_else(|| {
+                        SidecarError::InvalidState(String::from(
+                            "`python -c` requires a code argument",
+                        ))
+                    })?;
+                    let rest: Vec<String> = iter.cloned().collect();
+                    (code, rest)
+                }
+                Some("-m") => {
+                    return Err(SidecarError::InvalidState(String::from(
+                        "`python -m module` is not yet supported via shell dispatch; use `python -c CODE` or `python script.py`",
+                    )));
+                }
+                Some(specifier) if specifier.starts_with('-') => {
+                    return Err(SidecarError::InvalidState(format!(
+                        "python flag `{specifier}` is not yet supported via shell dispatch; only `-c` and direct script paths are wired"
+                    )));
+                }
+                Some(specifier) => {
+                    let guest_script = resolve_path_like_guest_specifier(&guest_cwd, specifier);
+                    if !guest_script.ends_with(".py") {
+                        return Err(SidecarError::InvalidState(format!(
+                            "python script `{specifier}` must end in `.py` so the Pyodide runner treats it as a file (resolved to `{guest_script}`)"
+                        )));
+                    }
+                    let rest: Vec<String> = iter.cloned().collect();
+                    (guest_script, rest)
+                }
+            };
+
+            prepare_guest_runtime_env(vm, &mut env, &guest_cwd, &host_cwd, None)?;
+
+            return Ok(ResolvedChildProcessExecution {
+                command: String::from(PYTHON_COMMAND),
+                process_args: std::iter::once(command.clone())
+                    .chain(process_args.iter().cloned())
+                    .collect(),
+                runtime: GuestRuntimeKind::Python,
+                entrypoint,
+                execution_args,
+                env,
+                guest_cwd,
+                host_cwd,
+                wasm_permission_tier: None,
+                tool_command: false,
+            });
+        }
+
         if is_node_runtime_command(&command) {
             if let Some(cli) = resolve_host_node_cli_entrypoint(&command) {
                 env.insert(
@@ -4967,9 +5047,7 @@ where
             let kernel_command = match resolved.runtime {
                 GuestRuntimeKind::JavaScript => JAVASCRIPT_COMMAND,
                 GuestRuntimeKind::WebAssembly => WASM_COMMAND,
-                GuestRuntimeKind::Python => {
-                    unreachable!("python child_process execution is rejected")
-                }
+                GuestRuntimeKind::Python => PYTHON_COMMAND,
             };
             let kernel_handle = vm
                 .kernel
@@ -5067,7 +5145,65 @@ where
                     ActiveExecution::Wasm(execution)
                 }
                 GuestRuntimeKind::Python => {
-                    unreachable!("python child_process execution is rejected")
+                    // Mirror of the top-level python dispatch, for the guest
+                    // child-spawn path (e.g. sh -c "cd X && python3 y.py").
+                    let python_file_path = python_file_entrypoint(&resolved.entrypoint);
+                    let pyodide_dist_path = self
+                        .python_engine
+                        .bundled_pyodide_dist_path_for_vm(vm_id)
+                        .map_err(python_error)?;
+                    let pyodide_cache_path = pyodide_dist_path
+                        .parent()
+                        .and_then(Path::parent)
+                        .unwrap_or(pyodide_dist_path.as_path())
+                        .join("pyodide-package-cache");
+                    add_runtime_guest_path_mapping(
+                        &mut execution_env,
+                        PYTHON_PYODIDE_GUEST_ROOT,
+                        &pyodide_dist_path,
+                    );
+                    add_runtime_guest_path_mapping(
+                        &mut execution_env,
+                        PYTHON_PYODIDE_CACHE_GUEST_ROOT,
+                        &pyodide_cache_path,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_READ_PATHS",
+                        &pyodide_dist_path,
+                        true,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_READ_PATHS",
+                        &pyodide_cache_path,
+                        true,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_WRITE_PATHS",
+                        &pyodide_cache_path,
+                        false,
+                    );
+                    let context = self
+                        .python_engine
+                        .create_context(CreatePythonContextRequest {
+                            vm_id: vm_id.to_owned(),
+                            pyodide_dist_path,
+                        });
+                    let execution = self
+                        .python_engine
+                        .start_execution(StartPythonExecutionRequest {
+                            vm_id: vm_id.to_owned(),
+                            context_id: context.context_id,
+                            code: resolved.entrypoint.clone(),
+                            file_path: python_file_path,
+                            env: execution_env,
+                            cwd: resolved.host_cwd.clone(),
+                            argv: resolved.execution_args.clone(),
+                        })
+                        .map_err(python_error)?;
+                    ActiveExecution::Python(execution)
                 }
             };
             let kernel_stdin_writer_fd = match javascript_child_process_stdin_mode(&request) {
@@ -5316,9 +5452,7 @@ where
             let kernel_command = match resolved.runtime {
                 GuestRuntimeKind::JavaScript => JAVASCRIPT_COMMAND,
                 GuestRuntimeKind::WebAssembly => WASM_COMMAND,
-                GuestRuntimeKind::Python => {
-                    unreachable!("python child_process execution is rejected")
-                }
+                GuestRuntimeKind::Python => PYTHON_COMMAND,
             };
             let kernel_handle = vm
                 .kernel
@@ -5415,7 +5549,65 @@ where
                     ActiveExecution::Wasm(execution)
                 }
                 GuestRuntimeKind::Python => {
-                    unreachable!("python child_process execution is rejected")
+                    // Mirror of the top-level python dispatch, for the guest
+                    // child-spawn path (e.g. sh -c "cd X && python3 y.py").
+                    let python_file_path = python_file_entrypoint(&resolved.entrypoint);
+                    let pyodide_dist_path = self
+                        .python_engine
+                        .bundled_pyodide_dist_path_for_vm(vm_id)
+                        .map_err(python_error)?;
+                    let pyodide_cache_path = pyodide_dist_path
+                        .parent()
+                        .and_then(Path::parent)
+                        .unwrap_or(pyodide_dist_path.as_path())
+                        .join("pyodide-package-cache");
+                    add_runtime_guest_path_mapping(
+                        &mut execution_env,
+                        PYTHON_PYODIDE_GUEST_ROOT,
+                        &pyodide_dist_path,
+                    );
+                    add_runtime_guest_path_mapping(
+                        &mut execution_env,
+                        PYTHON_PYODIDE_CACHE_GUEST_ROOT,
+                        &pyodide_cache_path,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_READ_PATHS",
+                        &pyodide_dist_path,
+                        true,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_READ_PATHS",
+                        &pyodide_cache_path,
+                        true,
+                    );
+                    add_runtime_host_access_path(
+                        &mut execution_env,
+                        "AGENT_OS_EXTRA_FS_WRITE_PATHS",
+                        &pyodide_cache_path,
+                        false,
+                    );
+                    let context = self
+                        .python_engine
+                        .create_context(CreatePythonContextRequest {
+                            vm_id: vm_id.to_owned(),
+                            pyodide_dist_path,
+                        });
+                    let execution = self
+                        .python_engine
+                        .start_execution(StartPythonExecutionRequest {
+                            vm_id: vm_id.to_owned(),
+                            context_id: context.context_id,
+                            code: resolved.entrypoint.clone(),
+                            file_path: python_file_path,
+                            env: execution_env,
+                            cwd: resolved.host_cwd.clone(),
+                            argv: resolved.execution_args.clone(),
+                        })
+                        .map_err(python_error)?;
+                    ActiveExecution::Python(execution)
                 }
             };
             let kernel_stdin_writer_fd = match javascript_child_process_stdin_mode(&request) {
@@ -6711,6 +6903,87 @@ fn resolve_command_execution(
         });
     }
 
+    if is_python_runtime_command(command) {
+        // Shell `python`/`python3` dispatch — symmetric with the
+        // is_node_runtime_command branch above. Without this, sh's python
+        // invocation falls through to the "command not found" path because
+        // /bin/python is pruned at vm.rs (per the upstream "no /bin/python
+        // stub" rule). Cross-runtime FS unity is partial: pyodide.FS
+        // bridges the kernel VFS at /workspace only, so .py scripts and
+        // python open()/read() are kernel-visible only under /workspace.
+        // subprocess.run() from python still sees the wider VFS via the
+        // SubprocessRun RPC. Not yet wired: REPL, `-m module`, sys.argv
+        // plumbing for script args.
+        let mut iter = args.iter();
+        // Skip leading no-arg python flags we can safely ignore so
+        // `python -u script.py` works (Pyodide is already unbuffered;
+        // the others are inert for our exec).
+        while let Some(flag) = iter.clone().next() {
+            if matches!(
+                flag.as_str(),
+                "-u" | "-B" | "-E" | "-O" | "-OO" | "-s" | "-I" | "-q" | "-d"
+            ) {
+                iter.next();
+            } else {
+                break;
+            }
+        }
+        let first = iter.next();
+        let (entrypoint, execution_args) = match first.map(String::as_str) {
+            None => {
+                return Err(SidecarError::InvalidState(String::from(
+                    "python REPL (no args) is not yet supported; use `python -c CODE` or `python script.py`",
+                )));
+            }
+            Some("-c") => {
+                let code = iter.next().cloned().ok_or_else(|| {
+                    SidecarError::InvalidState(String::from(
+                        "`python -c` requires a code argument",
+                    ))
+                })?;
+                let rest: Vec<String> = iter.cloned().collect();
+                (code, rest)
+            }
+            Some("-m") => {
+                return Err(SidecarError::InvalidState(String::from(
+                    "`python -m module` is not yet supported via shell dispatch; use `python -c CODE` or `python script.py`",
+                )));
+            }
+            Some(specifier) if specifier.starts_with('-') => {
+                return Err(SidecarError::InvalidState(format!(
+                    "python flag `{specifier}` is not yet supported via shell dispatch; only `-c` and direct script paths are wired"
+                )));
+            }
+            Some(specifier) => {
+                let guest_script = resolve_path_like_guest_specifier(&guest_cwd, specifier);
+                if !guest_script.ends_with(".py") {
+                    return Err(SidecarError::InvalidState(format!(
+                        "python script `{specifier}` must end in `.py` so the Pyodide runner treats it as a file (resolved to `{guest_script}`)"
+                    )));
+                }
+                let rest: Vec<String> = iter.cloned().collect();
+                (guest_script, rest)
+            }
+        };
+
+        prepare_guest_runtime_env(vm, &mut env, &guest_cwd, &host_cwd, None)?;
+
+        return Ok(ResolvedChildProcessExecution {
+            command: String::from(PYTHON_COMMAND),
+            process_args: std::iter::once(command.to_owned())
+                .chain(args.iter().cloned())
+                .collect(),
+            runtime: GuestRuntimeKind::Python,
+            entrypoint,
+            execution_args,
+            env,
+            guest_cwd,
+            host_cwd,
+            wasm_permission_tier: None,
+            tool_command: false,
+        });
+    }
+
     if command.ends_with(".js") || command.ends_with(".mjs") || command.ends_with(".cjs") {
         let requested_host_entrypoint = resolve_host_entrypoint_within_vm_host_cwd(vm, command);
         if requested_host_entrypoint.is_some() && !allow_host_path_overrides {
@@ -7459,6 +7732,14 @@ fn is_node_runtime_command(command: &str) -> bool {
             .file_name()
             .and_then(|name| name.to_str())
             .is_some_and(|name| matches!(name, "node" | "npm" | "npx"))
+}
+
+fn is_python_runtime_command(command: &str) -> bool {
+    matches!(command, "python" | "python3")
+        || Path::new(command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| matches!(name, "python" | "python3"))
 }
 
 fn resolve_special_node_cli_invocation(

@@ -1,0 +1,25 @@
+# Runtime image for the agent-os fork HTTP service.
+# Base = ubuntu 24.04 + node 24 to match the codespace's glibc (2.39) ABI the
+# prebuilt native modules (isolated-vm, better-sqlite3) + the sidecar binary
+# were built against.
+FROM ubuntu:24.04
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates && \
+    curl -fsSL https://deb.nodesource.com/setup_24.x | bash - && \
+    apt-get install -y --no-install-recommends nodejs && \
+    rm -rf /var/lib/apt/lists/*
+# Match the codespace path so REPO_ROOT (../../.. from packages/core/dist) and
+# the registry wasm symlinks (absolute -> /workspaces/agent-os/node_modules/...)
+# resolve unchanged.
+WORKDIR /workspaces/agent-os
+COPY . /workspaces/agent-os
+# The sidecar binary is staged at the context root (_sidecar_bin) because the
+# whole target/ tree (4.3G of build intermediates) is .dockerignored.
+RUN mkdir -p target/debug && \
+    cp _sidecar_bin target/debug/agent-os-sidecar && \
+    chmod +x target/debug/agent-os-sidecar && \
+    rm -f _sidecar_bin && \
+    touch target/debug/agent-os-sidecar
+ENV PORT=3002
+ENV AGENTOS_API_KEY=""
+EXPOSE 3002
+CMD ["sh","-c","cd examples/http-service && node --import tsx src/index.ts"]

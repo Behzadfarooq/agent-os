@@ -86,9 +86,9 @@ pub(crate) struct HostDirFilesystem {
 impl HostDirFilesystem {
     pub(crate) fn new(host_path: impl AsRef<Path>) -> VfsResult<Self> {
         let canonical_root = fs::canonicalize(host_path.as_ref())
-            .map_err(|error| io_error_to_vfs("open", "/", error))?;
+            .map_err(|error| io_error_to_vfs("open", &format!("{}", host_path.as_ref().display()), error))?;
         let metadata =
-            fs::metadata(&canonical_root).map_err(|error| io_error_to_vfs("stat", "/", error))?;
+            fs::metadata(&canonical_root).map_err(|error| io_error_to_vfs("stat", &format!("{}", canonical_root.display()), error))?;
         if !metadata.is_dir() {
             return Err(VfsError::new(
                 "ENOTDIR",
@@ -102,7 +102,7 @@ impl HostDirFilesystem {
         Ok(Self {
             host_root: canonical_root.clone(),
             host_root_dir: Arc::new(
-                File::open(&canonical_root).map_err(|error| io_error_to_vfs("open", "/", error))?,
+                File::open(&canonical_root).map_err(|error| io_error_to_vfs("open", &format!("{}", host_path.as_ref().display()), error))?,
             ),
         })
     }

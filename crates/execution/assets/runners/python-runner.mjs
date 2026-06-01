@@ -597,6 +597,24 @@ function createPythonBridgeRpcBridge() {
     async fsMkdir(path, options = {}) {
       this.fsMkdirSync(path, options);
     },
+    fsDeleteSync(path) {
+      requestSync("fsDelete", { path });
+    },
+    async fsDelete(path) {
+      this.fsDeleteSync(path);
+    },
+    fsRenameSync(source, destination) {
+      requestSync("fsRename", { path: source, destinationPath: destination });
+    },
+    async fsRename(source, destination) {
+      this.fsRenameSync(source, destination);
+    },
+    fsChmodSync(path, mode) {
+      requestSync("fsChmod", { path, mode });
+    },
+    async fsChmod(path, mode) {
+      this.fsChmodSync(path, mode);
+    },
     httpRequestSync(url, method = 'GET', headersJson = '{}', bodyBase64 = null) {
       let headers;
       try {
@@ -772,6 +790,24 @@ function createPythonFdRpcBridge() {
     },
     async fsMkdir(path, options = {}) {
       this.fsMkdirSync(path, options);
+    },
+    fsDeleteSync(path) {
+      requestSync("fsDelete", { path });
+    },
+    async fsDelete(path) {
+      this.fsDeleteSync(path);
+    },
+    fsRenameSync(source, destination) {
+      requestSync("fsRename", { path: source, destinationPath: destination });
+    },
+    async fsRename(source, destination) {
+      this.fsRenameSync(source, destination);
+    },
+    fsChmodSync(path, mode) {
+      requestSync("fsChmod", { path, mode });
+    },
+    async fsChmod(path, mode) {
+      this.fsChmodSync(path, mode);
     },
     httpRequestSync(url, method = 'GET', headersJson = '{}', bodyBase64 = null) {
       let headers;
@@ -1262,6 +1298,8 @@ function installPythonRuntimeEnv(pyodide) {
   }
 
   const runtimeEnv = buildPythonRuntimeEnv();
+  const argvJson = readRunnerEnv("AGENT_OS_PYTHON_ARGV") ?? "[]";
+  const filePath = readRunnerEnv(PYTHON_FILE_ENV) ?? "";
 
   pyodide.runPython(`
 import json as _agent_os_json
@@ -1269,6 +1307,56 @@ import os as _agent_os_os
 
 for _agent_os_key, _agent_os_value in _agent_os_json.loads(${JSON.stringify(JSON.stringify(runtimeEnv))}).items():
     _agent_os_os.environ[_agent_os_key] = _agent_os_value
+
+_agent_os_pwd = _agent_os_os.environ.get("PWD")
+if _agent_os_pwd:
+    try:
+        _agent_os_os.chdir(_agent_os_pwd)
+    except OSError:
+        pass
+
+import sys as _agent_os_sys
+_agent_os_extra_argv = _agent_os_json.loads(${JSON.stringify(argvJson)})
+_agent_os_script_path = ${JSON.stringify(filePath)}
+if _agent_os_script_path:
+    _agent_os_sys.argv = [_agent_os_script_path] + list(_agent_os_extra_argv)
+else:
+    _agent_os_sys.argv = ["-c"] + list(_agent_os_extra_argv)
+
+# Force stdout/stderr to flush after every write. Combined with
+# pyodide.setStdout({isatty: true}) above, this gives per-write output
+# delivery so print(x, end='') and sys.stdout.write don't get swallowed.
+class _AgentOsAutoFlushStream:
+    def __init__(self, stream):
+        object.__setattr__(self, "_agent_os_inner", stream)
+    def write(self, data):
+        inner = object.__getattribute__(self, "_agent_os_inner")
+        result = inner.write(data)
+        try:
+            inner.flush()
+        except Exception:
+            pass
+        return result
+    def writelines(self, lines):
+        inner = object.__getattribute__(self, "_agent_os_inner")
+        result = inner.writelines(lines)
+        try:
+            inner.flush()
+        except Exception:
+            pass
+        return result
+    def __getattr__(self, name):
+        inner = object.__getattribute__(self, "_agent_os_inner")
+        return getattr(inner, name)
+try:
+    _agent_os_sys.stdout = _AgentOsAutoFlushStream(_agent_os_sys.stdout)
+except Exception:
+    pass
+try:
+    _agent_os_sys.stderr = _AgentOsAutoFlushStream(_agent_os_sys.stderr)
+except Exception:
+    pass
+
 `);
 }
 
@@ -1638,6 +1726,13 @@ function installPythonWorkspaceFs(pyodide, bridge) {
         node.agentOsDirty = true;
         node.agentOsLoaded = true;
       }
+      if (attr && typeof attr.mode === 'number') {
+        try {
+          withFsErrors(() => bridge.fsChmodSync(nodeGuestPath(node), attr.mode & 0o7777));
+        } catch (error) {
+          if (error instanceof FS.ErrnoError) throw error;
+        }
+      }
     },
   };
 
@@ -1682,11 +1777,19 @@ function installPythonWorkspaceFs(pyodide, bridge) {
     },
     setattr(node, attr) {
       memfsDirNodeOps.setattr(node, attr);
+      if (attr && typeof attr.mode === 'number') {
+        try {
+          withFsErrors(() => bridge.fsChmodSync(nodeGuestPath(node), attr.mode & 0o7777));
+        } catch (error) {
+          if (error instanceof FS.ErrnoError) throw error;
+        }
+      }
     },
     lookup(parent, name) {
       syncDirectory(parent);
+      let node;
       try {
-        return memfsDirNodeOps.lookup(parent, name);
+        node = memfsDirNodeOps.lookup(parent, name);
       } catch (error) {
         if (!(error instanceof FS.ErrnoError) || error.errno !== ERRNO_CODES.ENOENT) {
           throw error;
@@ -1694,10 +1797,17 @@ function installPythonWorkspaceFs(pyodide, bridge) {
 
         const guestPath = joinGuestPath(nodeGuestPath(parent), name);
         const stat = withFsErrors(() => bridge.fsStatSync(guestPath));
-        const child = createWorkspaceNode(parent, name, stat.mode, 0, guestPath);
-        updateNodeFromRemoteStat(child, stat);
-        return child;
+        node = createWorkspaceNode(parent, name, stat.mode, 0, guestPath);
+        updateNodeFromRemoteStat(node, stat);
       }
+      // Eagerly load file contents so the MEMFS view of the file size
+      // matches the remote (kernel VFS) view. Without this, pyodide's
+      // open(path, 'a') sees a 0-length buffer, sets position=0, and
+      // the subsequent write overwrites instead of appending.
+      if (node && FS.isFile(node.mode) && !node.agentOsLoaded && !node.agentOsDirty) {
+        try { loadFileContents(node); } catch { /* leave empty if remote read fails */ }
+      }
+      return node;
     },
     mknod(parent, name, mode, dev) {
       const guestPath = joinGuestPath(nodeGuestPath(parent), name);
@@ -1712,14 +1822,32 @@ function installPythonWorkspaceFs(pyodide, bridge) {
       }
       return node;
     },
-    rename() {
-      throw new FS.ErrnoError(ERRNO_CODES.ENOSYS);
+    rename(oldNode, newParent, newName) {
+      const oldGuestPath = nodeGuestPath(oldNode);
+      const newGuestPath = joinGuestPath(nodeGuestPath(newParent), newName);
+      withFsErrors(() => bridge.fsRenameSync(oldGuestPath, newGuestPath));
+      try { memfsDirNodeOps.rename(oldNode, newParent, newName); } catch (error) {
+        if (!(error instanceof FS.ErrnoError)) throw error;
+      }
+      try { oldNode.agentOsGuestPath = newGuestPath; } catch {}
     },
-    unlink() {
-      throw new FS.ErrnoError(ERRNO_CODES.ENOSYS);
+    unlink(parent, name) {
+      const guestPath = joinGuestPath(nodeGuestPath(parent), name);
+      withFsErrors(() => bridge.fsDeleteSync(guestPath));
+      try { memfsDirNodeOps.unlink(parent, name); } catch (error) {
+        if (!(error instanceof FS.ErrnoError) || error.errno !== ERRNO_CODES.ENOENT) {
+          throw error;
+        }
+      }
     },
-    rmdir() {
-      throw new FS.ErrnoError(ERRNO_CODES.ENOSYS);
+    rmdir(parent, name) {
+      const guestPath = joinGuestPath(nodeGuestPath(parent), name);
+      withFsErrors(() => bridge.fsDeleteSync(guestPath));
+      try { memfsDirNodeOps.rmdir(parent, name); } catch (error) {
+        if (!(error instanceof FS.ErrnoError) || error.errno !== ERRNO_CODES.ENOENT) {
+          throw error;
+        }
+      }
     },
     readdir(node) {
       syncDirectory(node);
@@ -1828,6 +1956,7 @@ function installPythonStdin(pyodide) {
     },
   });
 }
+
 
 function resolvePythonSource(pyodide) {
   const filePath = readRunnerEnv(PYTHON_FILE_ENV);
@@ -1952,6 +2081,55 @@ try {
   installPythonKernelRpcShims(pyodide);
   installPythonGuestProcessHardening();
   installPythonGuestImportBlocklist(pyodide);
+  // Replace pyodide's default line-batched stdout/stderr with per-write
+  // callbacks so print(x, end='') and sys.stdout.write('x') aren't lost.
+  // We use the `batched` field for whole-string writes (more reliable than
+  // raw per-char) and set isatty so Python's TextIOWrapper line-buffers
+  // instead of block-buffering. We ALSO patch sys.stdout/sys.stderr in
+  // installPythonRuntimeEnv to flush after every write — combined, that
+  // produces per-write output.
+  // pyodide stdout default is line-batched. Replace with per-write `write`
+  // callback so print(x, end='') and sys.stdout.write('x') surface partial
+  // lines. Convert Uint8Array buffer → string via TextDecoder (Buffer.from
+  // is unreliable in the V8 isolate polyfill).
+  const _agentOsStdoutDecoder = new TextDecoder('utf-8', { fatal: false });
+  const _agentOsStderrDecoder = new TextDecoder('utf-8', { fatal: false });
+  if (typeof pyodide.setStdout === 'function') {
+    try {
+      pyodide.setStdout({
+        write: (buffer) => {
+          try {
+            const text = _agentOsStdoutDecoder.decode(buffer, { stream: true });
+            if (text.length > 0) process.stdout.write(text);
+          } catch (e) {
+            // Defensive: never throw from the stdout callback.
+          }
+          return buffer.length;
+        },
+        isatty: false,
+      });
+    } catch (error) {
+      // Fall back to loadPyodide config.
+    }
+  }
+  if (typeof pyodide.setStderr === 'function') {
+    try {
+      pyodide.setStderr({
+        write: (buffer) => {
+          try {
+            const text = _agentOsStderrDecoder.decode(buffer, { stream: true });
+            if (text.length > 0) process.stderr.write(text);
+          } catch (e) {
+            // Defensive.
+          }
+          return buffer.length;
+        },
+        isatty: false,
+      });
+    } catch (error) {
+      // Fall back.
+    }
+  }
   installPythonRuntimeEnv(pyodide);
   const source = readRunnerEnv(PYTHON_FILE_ENV) != null ? 'file' : 'inline';
   emitPythonStartupMetrics({

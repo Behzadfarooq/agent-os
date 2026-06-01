@@ -682,7 +682,11 @@ export class NativeSidecarKernelProxy {
 		const canUseDirectExec = (
 			driver: string | undefined,
 			commandName: string | undefined,
-		) => driver === "wasmvm" || (driver === "node" && commandName === "node");
+		) =>
+			driver === "wasmvm" ||
+			(driver === "node" && commandName === "node") ||
+			commandName === "python" ||
+			commandName === "python3";
 		const parsedRedirectCommandHasRedirects = Boolean(
 			parsedRedirectCommand &&
 				(parsedRedirectCommand.stdinPath !== undefined ||
@@ -690,7 +694,6 @@ export class NativeSidecarKernelProxy {
 		);
 		if (
 			parsedRedirectCommand &&
-			parsedRedirectCommandDriver &&
 			canUseDirectExec(
 				parsedRedirectCommandDriver,
 				parsedRedirectCommand.command,
@@ -769,7 +772,6 @@ export class NativeSidecarKernelProxy {
 			parsedCommandDriver === "wasmvm" && parsedCommand?.[0] === "pwd";
 		if (
 			parsedCommand &&
-			parsedCommandDriver &&
 			canUseDirectExec(parsedCommandDriver, parsedCommand[0]) &&
 			!requiresShellWrappedWasmCwd
 		) {

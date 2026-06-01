@@ -76,6 +76,52 @@ importers:
         specifier: ^4.19.2
         version: 4.21.0
 
+  examples/http-service:
+    dependencies:
+      '@hono/node-server':
+        specifier: ^1.19.11
+        version: 1.19.12(hono@4.12.9)
+      '@rivet-dev/agent-os-common':
+        specifier: workspace:*
+        version: link:../../registry/software/common
+      '@rivet-dev/agent-os-core':
+        specifier: workspace:*
+        version: link:../../packages/core
+      '@rivet-dev/agent-os-fd':
+        specifier: workspace:*
+        version: link:../../registry/software/fd
+      '@rivet-dev/agent-os-file':
+        specifier: workspace:*
+        version: link:../../registry/software/file
+      '@rivet-dev/agent-os-jq':
+        specifier: workspace:*
+        version: link:../../registry/software/jq
+      '@rivet-dev/agent-os-ripgrep':
+        specifier: workspace:*
+        version: link:../../registry/software/ripgrep
+      '@rivet-dev/agent-os-tree':
+        specifier: workspace:*
+        version: link:../../registry/software/tree
+      '@rivet-dev/agent-os-unzip':
+        specifier: workspace:*
+        version: link:../../registry/software/unzip
+      '@rivet-dev/agent-os-yq':
+        specifier: workspace:*
+        version: link:../../registry/software/yq
+      hono:
+        specifier: ^4.12.8
+        version: 4.12.9
+    devDependencies:
+      '@types/node':
+        specifier: ^22.10.2
+        version: 22.19.15
+      tsx:
+        specifier: ^4.19.0
+        version: 4.21.0
+      typescript:
+        specifier: ^5.7.2
+        version: 5.9.3
+
   examples/quickstart:
     dependencies:
       '@rivet-dev/agent-os-claude':

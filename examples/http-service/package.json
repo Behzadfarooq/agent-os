@@ -1,0 +1,29 @@
+{
+  "name": "@rivet-dev/agent-os-http-service",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "HTTP service exposing the agent-os fork's persistent VM with a Daytona-compatible API.",
+  "scripts": {
+    "start": "node --import tsx src/index.ts",
+    "build": "tsc"
+  },
+  "dependencies": {
+    "@hono/node-server": "^1.19.11",
+    "hono": "^4.12.8",
+    "@rivet-dev/agent-os-core": "workspace:*",
+    "@rivet-dev/agent-os-common": "workspace:*",
+    "@rivet-dev/agent-os-jq": "workspace:*",
+    "@rivet-dev/agent-os-ripgrep": "workspace:*",
+    "@rivet-dev/agent-os-tree": "workspace:*",
+    "@rivet-dev/agent-os-fd": "workspace:*",
+    "@rivet-dev/agent-os-file": "workspace:*",
+    "@rivet-dev/agent-os-unzip": "workspace:*",
+    "@rivet-dev/agent-os-yq": "workspace:*"
+  },
+  "devDependencies": {
+    "@types/node": "^22.10.2",
+    "tsx": "^4.19.0",
+    "typescript": "^5.7.2"
+  }
+}

@@ -1,0 +1,9 @@
+.git
+crates
+target
+.agent
+.turbo
+docs
+docs-internal
+scripts/benchmarks
+registry/tests

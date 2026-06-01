@@ -168,6 +168,7 @@ where
         let mut execution_commands = vec![
             String::from(JAVASCRIPT_COMMAND),
             String::from(PYTHON_COMMAND),
+            String::from("python3"),
             String::from(WASM_COMMAND),
         ];
         execution_commands.extend(command_guest_paths.keys().cloned());
@@ -177,7 +178,10 @@ where
                 execution_commands,
             ))
             .map_err(kernel_error)?;
-        prune_kernel_command_stub(&mut kernel, "/bin/python")?;
+        // Keep the /bin/python(3) stubs so the guest shell can spawn python the
+        // same way it spawns node. Dispatch is wired in execution.rs
+        // (is_python_runtime_command). Previously pruned because shell-python was
+        // unwired upstream; it is wired now.
         kernel
             .root_filesystem_mut()
             .expect("native sidecar root filesystem should exist")
@@ -333,8 +337,12 @@ where
         .and_then(|()| {
             vm.command_guest_paths = discover_command_guest_paths(&mut vm.kernel);
             refresh_guest_command_path_env(&mut vm.guest_env, &vm.command_guest_paths);
-            let mut execution_commands =
-                vec![String::from(JAVASCRIPT_COMMAND), String::from(WASM_COMMAND)];
+            let mut execution_commands = vec![
+                String::from(JAVASCRIPT_COMMAND),
+                String::from(PYTHON_COMMAND),
+                String::from("python3"),
+                String::from(WASM_COMMAND),
+            ];
             execution_commands.extend(vm.command_guest_paths.keys().cloned());
             vm.kernel
                 .register_driver(CommandDriver::new(
