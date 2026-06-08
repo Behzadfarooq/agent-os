@@ -232,6 +232,18 @@
     },
     {
       "convention": "sync",
+      "argumentTypes": ["timeoutMs: number"],
+      "returnType": "unknown",
+      "names": ["_pythonWorkerPollCommand"]
+    },
+    {
+      "convention": "sync",
+      "argumentTypes": ["requestId: number", "exitCode: number"],
+      "returnType": "void",
+      "names": ["_pythonWorkerEmitDone"]
+    },
+    {
+      "convention": "sync",
       "argumentTypes": ["...args: unknown[]"],
       "returnType": "unknown",
       "names": ["_kernelStdinReadRaw"]

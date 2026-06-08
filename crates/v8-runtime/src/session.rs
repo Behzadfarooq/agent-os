@@ -959,6 +959,9 @@ pub(crate) const SYNC_BRIDGE_FNS: &[&str] = &[
     // Python guest VFS RPC bridge
     "_pythonRpc",
     "_pythonStdinRead",
+    // Python warm-worker: resident interpreter command poll + completion signal
+    "_pythonWorkerPollCommand",
+    "_pythonWorkerEmitDone",
     // Module loading (syncPromise — host resolves async, Rust blocks)
     "_loadPolyfill",
     "_resolveModule",

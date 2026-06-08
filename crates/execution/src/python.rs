@@ -2,7 +2,7 @@ use crate::common::{encode_json_string, frozen_time_ms};
 use crate::javascript::{
     CreateJavascriptContextRequest, JavascriptExecution, JavascriptExecutionEngine,
     JavascriptExecutionError, JavascriptExecutionEvent, JavascriptSyncRpcRequest,
-    StartJavascriptExecutionRequest,
+    ResidentCommandFrame, ResidentWorkerBridge, StartJavascriptExecutionRequest,
 };
 use crate::node_import_cache::{NodeImportCache, NODE_IMPORT_CACHE_ASSET_ROOT_ENV};
 use crate::runtime_support::{
@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use tokio::sync::mpsc;
 const NODE_ALLOW_PROCESS_BINDINGS_ENV: &str = "AGENT_OS_ALLOW_PROCESS_BINDINGS";
 const NODE_GUEST_PATH_MAPPINGS_ENV: &str = "AGENT_OS_GUEST_PATH_MAPPINGS";
 const NODE_SYNC_RPC_DATA_BYTES_ENV: &str = "AGENT_OS_NODE_SYNC_RPC_DATA_BYTES";
@@ -33,6 +34,7 @@ const PYODIDE_CACHE_GUEST_ROOT: &str = "/__agent_os_pyodide_cache";
 const PYTHON_CODE_ENV: &str = "AGENT_OS_PYTHON_CODE";
 const PYTHON_FILE_ENV: &str = "AGENT_OS_PYTHON_FILE";
 const PYTHON_PREWARM_ONLY_ENV: &str = "AGENT_OS_PYTHON_PREWARM_ONLY";
+const PYTHON_WARM_WORKER_ENV: &str = "AGENT_OS_PYTHON_WARM_WORKER";
 const PYTHON_WARMUP_DEBUG_ENV: &str = "AGENT_OS_PYTHON_WARMUP_DEBUG";
 const PYTHON_WARMUP_METRICS_PREFIX: &str = "__AGENT_OS_PYTHON_WARMUP_METRICS__:";
 const PYTHON_OUTPUT_BUFFER_MAX_BYTES_ENV: &str = "AGENT_OS_PYTHON_OUTPUT_BUFFER_MAX_BYTES";
@@ -311,13 +313,28 @@ impl std::error::Error for PythonExecutionError {}
 pub struct PythonExecution {
     execution_id: String,
     child_pid: u32,
-    inner: JavascriptExecution,
+    /// The V8/Pyodide session. Always `Some` for the lifetime of this execution;
+    /// it is only taken in `Drop` (resident executions hand it back to the
+    /// engine's worker registry instead of destroying it).
+    inner: Option<JavascriptExecution>,
     pyodide_dist_path: PathBuf,
     pending_vfs_rpc: Arc<Mutex<Option<PendingVfsRpcState>>>,
     v8_session: crate::v8_host::V8SessionHandle,
     output_buffer_max_bytes: usize,
     execution_timeout: Option<Duration>,
     vfs_rpc_timeout: Duration,
+    /// Set when this command runs against a resident warm-worker session. Carries
+    /// the worker's completion mailbox (to synthesize this command's `Exited`) and
+    /// the channel that returns the borrowed session to the engine on `Drop`.
+    resident: Option<ResidentExecutionHandle>,
+}
+
+/// Per-command handle to a resident Python warm-worker (`AGENT_OS_PYTHON_WARM_WORKER`).
+#[derive(Debug)]
+struct ResidentExecutionHandle {
+    vm_id: String,
+    bridge: Arc<ResidentWorkerBridge>,
+    return_tx: mpsc::UnboundedSender<(String, JavascriptExecution)>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -334,6 +351,18 @@ enum PendingVfsRpcResolution {
 }
 
 impl PythonExecution {
+    fn inner_ref(&self) -> &JavascriptExecution {
+        self.inner
+            .as_ref()
+            .expect("python execution inner session missing")
+    }
+
+    fn inner_mut(&mut self) -> &mut JavascriptExecution {
+        self.inner
+            .as_mut()
+            .expect("python execution inner session missing")
+    }
+
     pub fn execution_id(&self) -> &str {
         &self.execution_id
     }
@@ -343,16 +372,16 @@ impl PythonExecution {
     }
 
     pub fn uses_shared_v8_runtime(&self) -> bool {
-        self.inner.uses_shared_v8_runtime()
+        self.inner_ref().uses_shared_v8_runtime()
     }
 
     pub fn write_stdin(&mut self, chunk: &[u8]) -> Result<(), PythonExecutionError> {
-        self.inner.write_kernel_stdin_only(chunk);
+        self.inner_mut().write_kernel_stdin_only(chunk);
         Ok(())
     }
 
     pub fn close_stdin(&mut self) -> Result<(), PythonExecutionError> {
-        self.inner.close_kernel_stdin_only();
+        self.inner_mut().close_kernel_stdin_only();
         Ok(())
     }
 
@@ -362,7 +391,7 @@ impl PythonExecution {
 
     pub fn kill(&mut self) -> Result<(), PythonExecutionError> {
         self.close_stdin()?;
-        self.inner.terminate().map_err(map_javascript_error)
+        self.inner_ref().terminate().map_err(map_javascript_error)
     }
 
     pub fn respond_vfs_rpc_success(
@@ -425,7 +454,7 @@ impl PythonExecution {
             }),
         };
 
-        self.inner
+        self.inner_mut()
             .respond_sync_rpc_success(id, result)
             .map_err(map_javascript_error)
     }
@@ -446,7 +475,7 @@ impl PythonExecution {
             PendingVfsRpcResolution::Missing => {}
         }
 
-        self.inner
+        self.inner_mut()
             .respond_sync_rpc_error(id, code, message)
             .map_err(map_javascript_error)
     }
@@ -456,7 +485,7 @@ impl PythonExecution {
         id: u64,
         result: Value,
     ) -> Result<(), PythonExecutionError> {
-        self.inner
+        self.inner_mut()
             .respond_sync_rpc_success(id, result)
             .map_err(map_javascript_error)
     }
@@ -467,9 +496,19 @@ impl PythonExecution {
         code: impl Into<String>,
         message: impl Into<String>,
     ) -> Result<(), PythonExecutionError> {
-        self.inner
+        self.inner_mut()
             .respond_sync_rpc_error(id, code, message)
             .map_err(map_javascript_error)
+    }
+
+    /// Take the exit code reported out of band by a resident warm-worker's
+    /// `_pythonWorkerEmitDone`, if this command has finished. Returns `None` for
+    /// non-resident executions, so those paths behave exactly as before.
+    fn take_resident_completion(&self) -> Option<i32> {
+        self.resident
+            .as_ref()
+            .and_then(|handle| handle.bridge.take_completion())
+            .map(|completion| completion.exit_code)
     }
 
     pub async fn poll_event(
@@ -478,13 +517,37 @@ impl PythonExecution {
     ) -> Result<Option<PythonExecutionEvent>, PythonExecutionError> {
         let started = Instant::now();
         loop {
+            // Resident fast path: drain any already-queued output without
+            // blocking, then surface the synthetic `Exited` as soon as the
+            // worker's emit-done is observed. Draining first is what guarantees
+            // no output is truncated (the bridge thread enqueues every stdout
+            // frame before the emit-done frame), and checking completion before
+            // the blocking wait avoids paying the poll budget after the last
+            // output of every command.
+            if self.resident.is_some() {
+                if let Some(event) = self
+                    .inner_ref()
+                    .poll_event(Duration::ZERO)
+                    .await
+                    .map_err(map_javascript_error)?
+                {
+                    if let Some(event) = self.translate_javascript_event(event)? {
+                        return Ok(Some(event));
+                    }
+                    continue;
+                }
+                if let Some(code) = self.take_resident_completion() {
+                    return Ok(Some(PythonExecutionEvent::Exited(code)));
+                }
+            }
+
             let remaining = if timeout.is_zero() {
                 Duration::ZERO
             } else {
                 timeout.saturating_sub(started.elapsed())
             };
             match self
-                .inner
+                .inner_ref()
                 .poll_event(remaining)
                 .await
                 .map_err(map_javascript_error)?
@@ -494,7 +557,12 @@ impl PythonExecution {
                         return Ok(Some(event));
                     }
                 }
-                None => return Ok(None),
+                None => {
+                    if let Some(code) = self.take_resident_completion() {
+                        return Ok(Some(PythonExecutionEvent::Exited(code)));
+                    }
+                    return Ok(None);
+                }
             }
         }
     }
@@ -505,9 +573,27 @@ impl PythonExecution {
     ) -> Result<Option<PythonExecutionEvent>, PythonExecutionError> {
         let deadline = Instant::now() + timeout;
         loop {
+            // See poll_event: drain queued output, then honor the resident
+            // worker's out-of-band completion before blocking again.
+            if self.resident.is_some() {
+                if let Some(event) = self
+                    .inner_ref()
+                    .poll_event_blocking(Duration::ZERO)
+                    .map_err(map_javascript_error)?
+                {
+                    if let Some(event) = self.translate_javascript_event(event)? {
+                        return Ok(Some(event));
+                    }
+                    continue;
+                }
+                if let Some(code) = self.take_resident_completion() {
+                    return Ok(Some(PythonExecutionEvent::Exited(code)));
+                }
+            }
+
             let remaining = deadline.saturating_duration_since(Instant::now());
             match self
-                .inner
+                .inner_ref()
                 .poll_event_blocking(remaining)
                 .map_err(map_javascript_error)?
             {
@@ -517,6 +603,9 @@ impl PythonExecution {
                     }
                 }
                 None => {
+                    if let Some(code) = self.take_resident_completion() {
+                        return Ok(Some(PythonExecutionEvent::Exited(code)));
+                    }
                     if Instant::now() >= deadline {
                         return Ok(None);
                     }
@@ -564,7 +653,7 @@ impl PythonExecution {
                 Some(PythonExecutionEvent::Stderr(chunk)) => stderr.extend(&chunk),
                 Some(PythonExecutionEvent::JavascriptSyncRpcRequest(request)) => {
                     if let Some((code, message)) = python_javascript_sync_rpc_error(&request) {
-                        self.inner
+                        self.inner_mut()
                             .respond_sync_rpc_error(request.id, code, message)
                             .map_err(map_javascript_error)?;
                         continue;
@@ -646,7 +735,7 @@ impl PythonExecution {
                         python_javascript_sync_rpc_action(&self.pyodide_dist_path, &request)?
                     {
                         respond_python_javascript_sync_rpc_action(
-                            &mut self.inner,
+                            self.inner_mut(),
                             request.id,
                             action,
                         )?;
@@ -664,12 +753,44 @@ impl PythonExecution {
 
 impl Drop for PythonExecution {
     fn drop(&mut self) {
-        let _ = self.close_stdin();
-        let _ = self.inner.terminate();
+        match self.resident.take() {
+            Some(handle) => {
+                // Resident command: hand the long-lived warm-worker session back
+                // to the engine's worker registry so the next command in this VM
+                // reuses the same warm Pyodide interpreter. Do not close stdin or
+                // terminate; the session lives on. If the engine dropped its
+                // receiver, the returned session falls out of the send error and
+                // drops here, which destroys it (today's behavior).
+                if let Some(session) = self.inner.take() {
+                    if let Err(undelivered) = handle.return_tx.send((handle.vm_id, session)) {
+                        drop(undelivered);
+                    }
+                }
+            }
+            None => {
+                let _ = self.close_stdin();
+                if let Some(session) = self.inner.take() {
+                    let _ = session.terminate();
+                    drop(session);
+                }
+            }
+        }
     }
 }
 
-#[derive(Debug, Default)]
+/// A resident Python warm-worker for one VM: the long-lived V8/Pyodide session
+/// (parked here between commands) plus its command/completion mailbox. Enabled
+/// only under `AGENT_OS_PYTHON_WARM_WORKER`.
+#[derive(Debug)]
+struct ResidentWorkerEntry {
+    /// The long-lived session, `Some` while parked and `None` while a command is
+    /// borrowing it (returned via the engine's `resident_return` channel on the
+    /// per-command execution's `Drop`).
+    session: Option<JavascriptExecution>,
+    bridge: Arc<ResidentWorkerBridge>,
+}
+
+#[derive(Debug)]
 pub struct PythonExecutionEngine {
     next_context_id: usize,
     next_execution_id: usize,
@@ -677,6 +798,34 @@ pub struct PythonExecutionEngine {
     import_caches: BTreeMap<String, NodeImportCache>,
     javascript_context_ids: BTreeMap<String, String>,
     javascript_engine: JavascriptExecutionEngine,
+    /// Resident warm-worker sessions keyed by `vm_id`. Engine-owned and accessed
+    /// only under `&mut self`, like the other per-VM maps above.
+    resident_workers: BTreeMap<String, ResidentWorkerEntry>,
+    /// Per-command executions hand their borrowed resident session back here on
+    /// `Drop`; the engine re-seats them into `resident_workers` before reading
+    /// the registry. A channel (not a shared lock) keeps the live, `!Sync`
+    /// session out of any `Sync`-required container.
+    resident_return_tx: mpsc::UnboundedSender<(String, JavascriptExecution)>,
+    resident_return_rx: mpsc::UnboundedReceiver<(String, JavascriptExecution)>,
+    next_worker_request_id: u64,
+}
+
+impl Default for PythonExecutionEngine {
+    fn default() -> Self {
+        let (resident_return_tx, resident_return_rx) = mpsc::unbounded_channel();
+        Self {
+            next_context_id: 0,
+            next_execution_id: 0,
+            contexts: BTreeMap::new(),
+            import_caches: BTreeMap::new(),
+            javascript_context_ids: BTreeMap::new(),
+            javascript_engine: JavascriptExecutionEngine::default(),
+            resident_workers: BTreeMap::new(),
+            resident_return_tx,
+            resident_return_rx,
+            next_worker_request_id: 0,
+        }
+    }
 }
 
 impl PythonExecutionEngine {
@@ -716,7 +865,7 @@ impl PythonExecutionEngine {
 
     pub fn start_execution(
         &mut self,
-        request: StartPythonExecutionRequest,
+        mut request: StartPythonExecutionRequest,
     ) -> Result<PythonExecution, PythonExecutionError> {
         let context = self
             .contexts
@@ -729,6 +878,27 @@ impl PythonExecutionEngine {
                 expected: context.vm_id,
                 found: request.vm_id,
             });
+        }
+
+        // The warm worker can be enabled per request (request.env) or as a
+        // deployment toggle via the engine's process env. Mirror the latter into
+        // request.env so it reaches BOTH this engine branch AND the spawned
+        // runner (build_python_internal_env forwards AGENT_OS_* from request.env
+        // into the runner's env; a process-env-only flag would enable the engine
+        // but leave the runner in one-shot mode).
+        if std::env::var(PYTHON_WARM_WORKER_ENV).as_deref() == Ok("1") {
+            request
+                .env
+                .entry(String::from(PYTHON_WARM_WORKER_ENV))
+                .or_insert_with(|| String::from("1"));
+        }
+
+        // Re-seat any resident sessions handed back by previously-dropped
+        // per-command executions before branching on the worker registry.
+        self.reclaim_returned_sessions();
+
+        if env_flag_enabled(&request.env, PYTHON_WARM_WORKER_ENV) {
+            return self.start_resident_execution(context, request);
         }
 
         let frozen_time_ms = frozen_time_ms();
@@ -774,6 +944,7 @@ impl PythonExecutionEngine {
             frozen_time_ms,
             false,
             warmup_metrics.as_deref(),
+            None,
         )?;
         let pending_vfs_rpc = Arc::new(Mutex::new(None));
         let vfs_rpc_timeout = python_vfs_rpc_timeout(&request);
@@ -782,13 +953,172 @@ impl PythonExecutionEngine {
             execution_id,
             child_pid: javascript_execution.child_pid(),
             v8_session: javascript_execution.v8_session_handle(),
-            inner: javascript_execution,
+            inner: Some(javascript_execution),
             pyodide_dist_path,
             pending_vfs_rpc,
             output_buffer_max_bytes: python_output_buffer_max_bytes(&request),
             execution_timeout: python_execution_timeout(&request),
             vfs_rpc_timeout,
+            resident: None,
         })
+    }
+
+    /// Resident warm-worker path (`AGENT_OS_PYTHON_WARM_WORKER`). Reuses one
+    /// long-lived V8/Pyodide session per VM, feeding it commands over the
+    /// `ResidentWorkerBridge` so micropip-installed packages persist across
+    /// commands and there is no per-command V8/Pyodide bring-up.
+    fn start_resident_execution(
+        &mut self,
+        context: PythonContext,
+        request: StartPythonExecutionRequest,
+    ) -> Result<PythonExecution, PythonExecutionError> {
+        let vm_id = context.vm_id.clone();
+
+        // `Some(true)` parked and available, `Some(false)` checked out, `None` miss.
+        // Compute an owned decision so the registry borrow does not span the
+        // `&mut self` spawn/insert below.
+        match self.resident_workers.get(&vm_id).map(|entry| entry.session.is_some()) {
+            // A command is already borrowing this VM's session. The runtime
+            // serializes per-VM execution (single in-flight sync RPC), so this is
+            // a caller-level concurrency error rather than a recoverable state.
+            Some(false) => {
+                return Err(PythonExecutionError::RpcResponse(format!(
+                    "resident python worker for vm {vm_id} is already running a command"
+                )));
+            }
+            // Parked session available; reuse it.
+            Some(true) => {}
+            // Miss: spawn the resident worker in warm-worker mode and register it.
+            None => {
+                let bridge = Arc::new(ResidentWorkerBridge::default());
+                let session = self.spawn_resident_worker(&context, &request, bridge.clone())?;
+                self.resident_workers.insert(
+                    vm_id.clone(),
+                    ResidentWorkerEntry {
+                        session: Some(session),
+                        bridge,
+                    },
+                );
+            }
+        }
+
+        self.next_worker_request_id += 1;
+        let frame = ResidentCommandFrame {
+            request_id: self.next_worker_request_id,
+            code: request.file_path.is_none().then(|| request.code.clone()),
+            file: request
+                .file_path
+                .as_ref()
+                .map(|path| path.display().to_string()),
+            cwd: Some(request.cwd.display().to_string()),
+            argv: request.argv.clone(),
+        };
+
+        let (session, bridge) = {
+            let entry = self
+                .resident_workers
+                .get_mut(&vm_id)
+                .expect("resident worker ensured above");
+            let session = entry
+                .session
+                .take()
+                .expect("resident worker session available (checked above)");
+            (session, entry.bridge.clone())
+        };
+
+        // Start each command with fresh stdin so per-command writes (and wait()'s
+        // close) match the one-shot path; no bytes bleed across commands on the
+        // shared session.
+        session.reset_kernel_stdin();
+        bridge.enqueue(frame);
+
+        self.next_execution_id += 1;
+        let execution_id = format!("exec-{}", self.next_execution_id);
+        let pyodide_dist_path =
+            resolved_pyodide_dist_path(&context.pyodide_dist_path, &request.cwd);
+        let pending_vfs_rpc = Arc::new(Mutex::new(None));
+        let vfs_rpc_timeout = python_vfs_rpc_timeout(&request);
+
+        Ok(PythonExecution {
+            execution_id,
+            child_pid: session.child_pid(),
+            v8_session: session.v8_session_handle(),
+            inner: Some(session),
+            pyodide_dist_path,
+            pending_vfs_rpc,
+            output_buffer_max_bytes: python_output_buffer_max_bytes(&request),
+            execution_timeout: python_execution_timeout(&request),
+            vfs_rpc_timeout,
+            resident: Some(ResidentExecutionHandle {
+                vm_id,
+                bridge,
+                return_tx: self.resident_return_tx.clone(),
+            }),
+        })
+    }
+
+    /// Spawn a fresh resident worker session for `vm_id` in warm-worker mode,
+    /// injecting the command/completion `bridge` so its
+    /// `_pythonWorkerPollCommand` / `_pythonWorkerEmitDone` calls are serviced
+    /// locally. Mirrors the non-resident spawn (prewarm included).
+    fn spawn_resident_worker(
+        &mut self,
+        context: &PythonContext,
+        request: &StartPythonExecutionRequest,
+        bridge: Arc<ResidentWorkerBridge>,
+    ) -> Result<JavascriptExecution, PythonExecutionError> {
+        let frozen_time_ms = frozen_time_ms();
+        let javascript_context =
+            self.javascript_engine
+                .create_context(CreateJavascriptContextRequest {
+                    vm_id: context.vm_id.clone(),
+                    bootstrap_module: None,
+                    compile_cache_root: None,
+                });
+        let javascript_context_id = javascript_context.context_id.clone();
+        self.javascript_context_ids
+            .insert(context.context_id.clone(), javascript_context_id.clone());
+        let warmup_metrics = {
+            let import_cache = self.import_caches.entry(context.vm_id.clone()).or_default();
+            import_cache
+                .ensure_materialized()
+                .map_err(PythonExecutionError::PrepareRuntime)?;
+            prewarm_python_path(
+                import_cache,
+                &mut self.javascript_engine,
+                &javascript_context_id,
+                context,
+                request,
+                frozen_time_ms,
+            )?
+        };
+        let import_cache = self
+            .import_caches
+            .get(&context.vm_id)
+            .expect("vm import cache should exist after materialization");
+        start_python_javascript_execution(
+            &mut self.javascript_engine,
+            import_cache,
+            &javascript_context_id,
+            context,
+            request,
+            frozen_time_ms,
+            false,
+            warmup_metrics.as_deref(),
+            Some(bridge),
+        )
+    }
+
+    /// Re-seat resident sessions returned by dropped per-command executions back
+    /// into their VM's worker entry. A returned session whose entry is gone (the
+    /// VM was disposed) is dropped here, which destroys it.
+    fn reclaim_returned_sessions(&mut self) {
+        while let Ok((vm_id, session)) = self.resident_return_rx.try_recv() {
+            match self.resident_workers.get_mut(&vm_id) {
+                Some(entry) => entry.session = Some(session),
+                None => drop(session),
+            }
+        }
     }
 
     pub fn dispose_vm(&mut self, vm_id: &str) {
@@ -796,6 +1126,19 @@ impl PythonExecutionEngine {
         self.javascript_context_ids
             .retain(|python_context_id, _| self.contexts.contains_key(python_context_id));
         self.import_caches.remove(vm_id);
+
+        // Tear down any resident warm-worker for this VM: reclaim a borrowed
+        // session first, then ask the worker to exit its poll loop and destroy
+        // the long-lived session.
+        self.reclaim_returned_sessions();
+        if let Some(entry) = self.resident_workers.remove(vm_id) {
+            entry.bridge.request_shutdown();
+            if let Some(session) = entry.session {
+                let _ = session.terminate();
+                drop(session);
+            }
+        }
+
         self.javascript_engine.dispose_vm(vm_id);
     }
 }
@@ -843,6 +1186,7 @@ fn map_javascript_error(error: JavascriptExecutionError) -> PythonExecutionError
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn start_python_javascript_execution(
     javascript_engine: &mut JavascriptExecutionEngine,
     import_cache: &NodeImportCache,
@@ -852,6 +1196,7 @@ fn start_python_javascript_execution(
     frozen_time_ms: u128,
     prewarm_only: bool,
     warmup_metrics: Option<&[u8]>,
+    resident_worker: Option<Arc<ResidentWorkerBridge>>,
 ) -> Result<JavascriptExecution, PythonExecutionError> {
     let internal_env =
         build_python_internal_env(import_cache, context, request, frozen_time_ms, prewarm_only);
@@ -861,14 +1206,17 @@ fn start_python_javascript_execution(
     env.extend(internal_env);
 
     javascript_engine
-        .start_execution(StartJavascriptExecutionRequest {
-            vm_id: request.vm_id.clone(),
-            context_id: javascript_context_id.to_owned(),
-            argv: vec![import_cache.python_runner_path().display().to_string()],
-            env,
-            cwd: request.cwd.clone(),
-            inline_code: Some(inline_code),
-        })
+        .start_execution_inner(
+            StartJavascriptExecutionRequest {
+                vm_id: request.vm_id.clone(),
+                context_id: javascript_context_id.to_owned(),
+                argv: vec![import_cache.python_runner_path().display().to_string()],
+                env,
+                cwd: request.cwd.clone(),
+                inline_code: Some(inline_code),
+            },
+            resident_worker,
+        )
         .map_err(map_javascript_error)
 }
 
@@ -1222,6 +1570,24 @@ fn prewarm_python_path(
     );
     let marker_exists = marker_path.exists();
 
+    // Prewarm quick-win: the prewarm child only warms the OS page cache and writes
+    // the marker on the first command per VM. On later commands the marker already
+    // exists, and with the Pyodide memory snapshot the exec child restores instead
+    // of re-reading the wasm/stdlib assets the prewarm was warming, so spawning a
+    // whole extra prewarm V8 session on every command is pure overhead. Skip it
+    // entirely once the marker exists.
+    if marker_exists {
+        return Ok(warmup_metrics_line(
+            debug_enabled,
+            false,
+            "cached",
+            0.0,
+            import_cache,
+            context,
+            request,
+        ));
+    }
+
     let started = Instant::now();
     let mut prewarm_execution = start_python_javascript_execution(
         javascript_engine,
@@ -1231,6 +1597,7 @@ fn prewarm_python_path(
         request,
         frozen_time_ms,
         true,
+        None,
         None,
     )?;
     let mut stdout = Vec::new();
@@ -1316,18 +1683,6 @@ fn prewarm_python_path(
             exit_code: result.exit_code,
             stderr: String::from_utf8_lossy(&result.stderr).into_owned(),
         });
-    }
-
-    if marker_exists {
-        return Ok(warmup_metrics_line(
-            debug_enabled,
-            false,
-            "cached",
-            0.0,
-            import_cache,
-            context,
-            request,
-        ));
     }
 
     fs::write(&marker_path, marker_contents).map_err(PythonExecutionError::PrepareWarmPath)?;

@@ -350,6 +350,7 @@ struct LocalBridgeState {
     timers: Arc<Mutex<HashMap<u64, LocalTimerEntry>>>,
     kernel_stdin: Arc<LocalKernelStdinBridge>,
     v8_session: Option<V8SessionHandle>,
+    resident_worker: Option<Arc<ResidentWorkerBridge>>,
 }
 
 #[derive(Debug, Default)]
@@ -362,6 +363,125 @@ struct LocalKernelStdinBridge {
 struct LocalKernelStdinState {
     bytes: VecDeque<u8>,
     closed: bool,
+}
+
+/// One queued command for a resident Python warm-worker. python.rs enqueues
+/// these; the worker runner pulls them via `_pythonWorkerPollCommand`.
+#[derive(Debug, Clone)]
+pub(crate) struct ResidentCommandFrame {
+    pub(crate) request_id: u64,
+    pub(crate) code: Option<String>,
+    pub(crate) file: Option<String>,
+    pub(crate) cwd: Option<String>,
+    pub(crate) argv: Vec<String>,
+}
+
+impl ResidentCommandFrame {
+    fn to_value(&self) -> Value {
+        json!({
+            "type": "command",
+            "requestId": self.request_id,
+            "code": self.code,
+            "file": self.file,
+            "cwd": self.cwd,
+            "argv": self.argv,
+        })
+    }
+}
+
+/// The exit signal a resident worker reports for one command via
+/// `_pythonWorkerEmitDone`.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct ResidentCompletion {
+    #[allow(dead_code)]
+    pub(crate) request_id: u64,
+    pub(crate) exit_code: i32,
+}
+
+/// Host-side mailbox for a resident Python warm-worker. The worker runner blocks
+/// on `_pythonWorkerPollCommand` (serviced by `poll`) for the next command and
+/// reports each command's exit via `_pythonWorkerEmitDone` (serviced by
+/// `emit_done`). Both are serviced local-immediate on the V8 host thread,
+/// mirroring `LocalKernelStdinBridge`. python.rs drives it via `enqueue`,
+/// `take_completion`, and `request_shutdown`.
+#[derive(Debug, Default)]
+pub(crate) struct ResidentWorkerBridge {
+    state: Mutex<ResidentWorkerState>,
+    ready: Condvar,
+}
+
+#[derive(Debug, Default)]
+struct ResidentWorkerState {
+    queue: VecDeque<ResidentCommandFrame>,
+    shutdown: bool,
+    completion: Option<ResidentCompletion>,
+}
+
+impl ResidentWorkerBridge {
+    /// Queue the next command for the worker (called from python.rs).
+    pub(crate) fn enqueue(&self, frame: ResidentCommandFrame) {
+        let mut state = self.state.lock().expect("resident worker state poisoned");
+        state.queue.push_back(frame);
+        self.ready.notify_all();
+    }
+
+    /// Take the exit signal reported by the worker's last `emit_done`, if any.
+    /// python.rs polls this to synthesize a per-command `Exited`.
+    pub(crate) fn take_completion(&self) -> Option<ResidentCompletion> {
+        let mut state = self.state.lock().expect("resident worker state poisoned");
+        state.completion.take()
+    }
+
+    /// Ask the worker to exit its loop. Wakes any parked `poll` so dispose is not
+    /// blocked for up to the poll timeout.
+    pub(crate) fn request_shutdown(&self) {
+        let mut state = self.state.lock().expect("resident worker state poisoned");
+        state.shutdown = true;
+        self.ready.notify_all();
+    }
+
+    /// Service `_pythonWorkerPollCommand`: block up to `timeoutMs` for the next
+    /// command, returning a command frame, a `{type:'shutdown'}` frame, or
+    /// `null` on idle. Mirrors `LocalKernelStdinBridge::read`.
+    fn poll(&self, args: &[Value]) -> Value {
+        let timeout =
+            Duration::from_millis(args.first().and_then(Value::as_u64).unwrap_or(100));
+        let deadline = Instant::now() + timeout;
+        let mut state = self.state.lock().expect("resident worker state poisoned");
+
+        while state.queue.is_empty() && !state.shutdown {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Value::Null;
+            }
+            let (next_state, wait_result) = self
+                .ready
+                .wait_timeout(state, remaining)
+                .expect("resident worker wait poisoned");
+            state = next_state;
+            if wait_result.timed_out() && state.queue.is_empty() && !state.shutdown {
+                return Value::Null;
+            }
+        }
+
+        if let Some(frame) = state.queue.pop_front() {
+            return frame.to_value();
+        }
+        json!({ "type": "shutdown" })
+    }
+
+    /// Service `_pythonWorkerEmitDone`: record the just-finished command's exit
+    /// code so python.rs can convert it into a synthetic `Exited`.
+    fn emit_done(&self, args: &[Value]) {
+        let request_id = args.first().and_then(Value::as_u64).unwrap_or(0);
+        let exit_code = args.get(1).and_then(Value::as_i64).unwrap_or(0) as i32;
+        let mut state = self.state.lock().expect("resident worker state poisoned");
+        state.completion = Some(ResidentCompletion {
+            request_id,
+            exit_code,
+        });
+        self.ready.notify_all();
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -1050,6 +1170,14 @@ impl JavascriptExecution {
         self.kernel_stdin.close();
     }
 
+    /// Reset the kernel stdin bridge to a fresh open/empty state. Used by the
+    /// resident Python warm-worker so each command starts with its own stdin
+    /// (matching the one-shot path) instead of inheriting the previous command's
+    /// closed flag or leftover bytes on the shared session.
+    pub(crate) fn reset_kernel_stdin(&self) {
+        self.kernel_stdin.reset();
+    }
+
     pub(crate) fn handle_kernel_stdin_sync_rpc(
         &mut self,
         request: &JavascriptSyncRpcRequest,
@@ -1345,6 +1473,18 @@ impl JavascriptExecutionEngine {
         &mut self,
         request: StartJavascriptExecutionRequest,
     ) -> Result<JavascriptExecution, JavascriptExecutionError> {
+        self.start_execution_inner(request, None)
+    }
+
+    /// Like `start_execution`, but optionally injects a resident warm-worker
+    /// bridge into the session's `LocalBridgeState` so the Python warm-worker
+    /// runner's `_pythonWorkerPollCommand` / `_pythonWorkerEmitDone` calls are
+    /// serviced locally on the V8 host thread (mirroring `_pythonStdinRead`).
+    pub(crate) fn start_execution_inner(
+        &mut self,
+        request: StartJavascriptExecutionRequest,
+        resident_worker: Option<Arc<ResidentWorkerBridge>>,
+    ) -> Result<JavascriptExecution, JavascriptExecutionError> {
         let context = self
             .contexts
             .get(&request.context_id)
@@ -1482,6 +1622,7 @@ impl JavascriptExecutionEngine {
                 translator,
                 kernel_stdin: kernel_stdin.clone(),
                 v8_session: Some(v8_session.clone()),
+                resident_worker,
                 ..Default::default()
             },
         );
@@ -2376,6 +2517,18 @@ impl LocalBridgeState {
             "_pythonStdinRead" => Some(LocalBridgeCallResult::Immediate(
                 self.kernel_stdin.read_python_raw(args),
             )),
+            "_pythonWorkerPollCommand" => Some(LocalBridgeCallResult::Immediate(
+                self.resident_worker
+                    .as_ref()
+                    .map(|bridge| bridge.poll(args))
+                    .unwrap_or_else(|| json!({ "type": "shutdown" })),
+            )),
+            "_pythonWorkerEmitDone" => {
+                if let Some(bridge) = self.resident_worker.as_ref() {
+                    bridge.emit_done(args);
+                }
+                Some(LocalBridgeCallResult::Immediate(Value::Null))
+            }
             "_scheduleTimer" => {
                 self.schedule_bridge_timer_response(call_id, timer_delay_ms(args.first()));
                 Some(LocalBridgeCallResult::Deferred)
@@ -3019,6 +3172,12 @@ impl LocalKernelStdinBridge {
         let mut state = self.state.lock().expect("kernel stdin state poisoned");
         state.closed = true;
         self.ready.notify_all();
+    }
+
+    fn reset(&self) {
+        let mut state = self.state.lock().expect("kernel stdin state poisoned");
+        state.bytes.clear();
+        state.closed = false;
     }
 
     fn read(&self, args: &[Value]) -> Value {

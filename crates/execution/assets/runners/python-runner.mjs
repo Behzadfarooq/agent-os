@@ -1,4 +1,4 @@
-import { closeSync, createReadStream, mkdirSync, readFileSync, readSync, writeSync } from 'node:fs';
+import { closeSync, createReadStream, mkdirSync, readFileSync, readSync, writeFileSync, writeSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import * as moduleBuiltin from 'node:module';
 import { performance as realPerformance } from 'node:perf_hooks';
@@ -83,6 +83,19 @@ const bridgePythonStdinRead =
     ? globalThis._pythonStdinRead
     : null;
 const bridgeKernelStdinRead = globalThis._kernelStdinRead ?? null;
+// Warm-worker bridge globals (resident-interpreter mode). The engine services
+// these locally on the V8 host thread, mirroring _pythonStdinRead: the poll call
+// blocks with a short host-side timeout and returns the next command frame (or
+// null on shutdown / an idle tick to keep the loop alive); emit-done reports the
+// per-command exit boundary back to the engine.
+const bridgePythonWorkerPoll =
+  canCallBridgeSync(globalThis._pythonWorkerPollCommand)
+    ? globalThis._pythonWorkerPollCommand
+    : null;
+const bridgePythonWorkerEmitDone =
+  canCallBridgeSync(globalThis._pythonWorkerEmitDone)
+    ? globalThis._pythonWorkerEmitDone
+    : null;
 const bridgeLoadFileSync =
   canCallBridgeSync(globalThis._loadFileSync)
     ? globalThis._loadFileSync
@@ -92,6 +105,16 @@ const originalGetBuiltinModule =
     ? process.getBuiltinModule.bind(process)
     : null;
 const CONTROL_PIPE_FD = parseControlPipeFd(readRunnerEnv('AGENT_OS_CONTROL_PIPE_FD'));
+const COMMAND_PIPE_FD = parseControlPipeFd(readRunnerEnv('AGENT_OS_COMMAND_PIPE_FD'));
+// Resident warm-worker, opt-in via AGENT_OS_PYTHON_WARM_WORKER=1: keep ONE Pyodide
+// interpreter alive across commands so installed packages persist and there is no
+// per-command bootstrap. Commands arrive over the _pythonWorkerPollCommand bridge
+// global (serviced locally by the engine on the V8 host thread, mirroring
+// _pythonStdinRead) and completion is reported over _pythonWorkerEmitDone -- NOT
+// OS pipes -- so no file descriptors are required. Default OFF preserves the
+// one-shot (snapshot) path byte-for-byte. See crates/execution/src/python.rs.
+const WARM_WORKER_ENABLED =
+  readRunnerEnv('AGENT_OS_PYTHON_WARM_WORKER') === '1';
 const register = typeof moduleBuiltin?.register === 'function' ? moduleBuiltin.register.bind(moduleBuiltin) : null;
 
 function readRunnerEnv(name) {
@@ -1971,6 +1994,134 @@ function resolvePythonSource(pyodide) {
   return requiredEnv(PYTHON_CODE_ENV);
 }
 
+// --- Warm-worker support (opt-in via AGENT_OS_PYTHON_WARM_WORKER) ----------
+// Per-frame source: a file in the Pyodide FS or inline code (mirrors
+// resolvePythonSource, but reads from the command frame instead of env vars).
+function resolveFrameSource(pyodide, frame) {
+  if (frame.file != null) {
+    if (typeof pyodide?.FS?.readFile !== 'function') {
+      throw new Error(`Pyodide FS.readFile() is required to execute ${frame.file}`);
+    }
+    return pyodide.FS.readFile(frame.file, { encoding: 'utf8' });
+  }
+  return typeof frame.code === 'string' ? frame.code : '';
+}
+
+// Hint to the engine for how long its _pythonWorkerPollCommand handler should
+// block waiting for a command before returning an idle tick. Short so the engine
+// can interrupt the parked poll promptly on dispose/terminate.
+const WORKER_POLL_TIMEOUT_MS = 100;
+
+// Block until the engine hands us the next command frame over the
+// _pythonWorkerPollCommand bridge global. The engine services this locally on the
+// V8 host thread (mirroring _pythonStdinRead) and returns:
+//   - {type:'command', requestId, code|file, cwd, argv} -> run it,
+//   - {type:'shutdown'} -> the worker should exit,
+//   - null/undefined -> no command within the timeout (idle); poll again.
+// The host owns the short blocking wait, so this loop is not a busy spin.
+function pollNextCommandFrame() {
+  while (true) {
+    const frame = callBridgeSync(bridgePythonWorkerPoll, [WORKER_POLL_TIMEOUT_MS]);
+    if (frame == null) {
+      continue; // idle tick: no command ready yet
+    }
+    return frame;
+  }
+}
+
+// Apply per-command cwd + argv to the resident interpreter before running the
+// command (cwd/argv are process-global in CPython, matching the one-shot
+// preamble). Context is passed as an embedded JSON literal so values can't break
+// out of the snippet.
+function applyPerCommandContext(pyodide, frame) {
+  const cwd =
+    typeof frame.cwd === 'string' && frame.cwd !== '' ? frame.cwd : null;
+  const argv = Array.isArray(frame.argv) ? frame.argv.map(String) : [];
+  const argv0 = frame.file != null ? String(frame.file) : '-c';
+  const ctxLiteral = JSON.stringify(JSON.stringify({ cwd, argv: [argv0, ...argv] }));
+  pyodide.runPython(
+    'import os as _aos_os, sys as _aos_sys, json as _aos_json\n' +
+      `_aos_ctx = _aos_json.loads(${ctxLiteral})\n` +
+      'if _aos_ctx.get("cwd"):\n' +
+      '    try:\n' +
+      '        _aos_os.chdir(_aos_ctx["cwd"])\n' +
+      '    except Exception:\n' +
+      '        pass\n' +
+      '_aos_sys.argv = list(_aos_ctx["argv"])\n',
+  );
+}
+
+// Flush Python's buffered stdout/stderr at a command boundary. The resident
+// interpreter never exits, so Python's normal end-of-run flush does not happen
+// between commands. Pyodide flushes on a SUCCESSFUL run, but an unhandled
+// exception propagates out before that flush, so output printed before the
+// exception would otherwise be lost (not bled) instead of delivered.
+function flushResidentPythonStreams(pyodide) {
+  try {
+    pyodide.runPython(
+      'import sys as _aos_flush_sys\n' +
+        '_aos_flush_sys.stdout.flush()\n' +
+        '_aos_flush_sys.stderr.flush()\n',
+    );
+  } catch {
+    // Best-effort: never let a flush failure break the worker loop.
+  }
+}
+
+// Keep ONE Pyodide interpreter alive and run each command frame in a FRESH user
+// namespace (so user globals don't leak across commands), while loaded modules
+// and micropip-installed packages stay resident. Pulls each command from the
+// engine over _pythonWorkerPollCommand and reports the per-command exit boundary
+// over _pythonWorkerEmitDone. Returns only on a {type:'shutdown'} frame. Worker
+// readiness is implicit: the engine's first poll-return IS the first command.
+async function runPythonWorkerLoop(pyodide) {
+  if (bridgePythonWorkerPoll == null || bridgePythonWorkerEmitDone == null) {
+    const error = new Error(
+      'AGENT_OS_PYTHON_WARM_WORKER is set but the _pythonWorkerPollCommand / ' +
+        '_pythonWorkerEmitDone bridge globals are unavailable; refusing to fall ' +
+        'back to a non-resident path',
+    );
+    error.code = 'ERR_AGENT_OS_PYTHON_WORKER_BRIDGE_UNAVAILABLE';
+    throw error;
+  }
+  const emitDone = (requestId, exitCode) => {
+    callBridgeSync(bridgePythonWorkerEmitDone, [requestId ?? null, exitCode]);
+  };
+  while (true) {
+    const frame = pollNextCommandFrame();
+    if (frame.type === 'shutdown') {
+      break;
+    }
+    if (frame.type !== 'command') {
+      emitDone(frame?.requestId ?? null, 1);
+      continue;
+    }
+    let exitCode = 0;
+    let namespace = null;
+    try {
+      applyPerCommandContext(pyodide, frame);
+      const code = resolveFrameSource(pyodide, frame);
+      namespace = pyodide.runPython('dict()');
+      await pyodide.runPythonAsync(code, { globals: namespace });
+    } catch (error) {
+      // Deliver any output the command printed before it raised, before
+      // appending the framework's error text, so pre-exception stdout is not
+      // lost (the resident interpreter never exits to flush it).
+      flushResidentPythonStreams(pyodide);
+      writeStream(process.stderr, formatError(error));
+      exitCode = 1;
+    } finally {
+      flushResidentPythonStreams(pyodide);
+      try {
+        namespace?.destroy?.();
+      } catch {
+        // ignore namespace teardown errors
+      }
+    }
+    emitDone(frame.requestId, exitCode);
+  }
+}
+
 let pythonVfsRpcBridge = null;
 
 try {
@@ -2021,9 +2172,15 @@ try {
   pythonVfsRpcBridge = installPythonVfsRpcBridge();
   installPythonGuestPreloadHardening(pythonVfsRpcBridge);
   mkdirSync(packageCacheDir, { recursive: true });
-  emitWarmupStage('before-load-pyodide');
-  const loadPyodideStarted = realPerformance.now();
-  const pyodide = await loadPyodide({
+  // Pyodide memory-snapshot fast path. A plain loadPyodide() rebuilds the entire
+  // CPython interpreter from scratch, which is the dominant per-command cost.
+  // Pyodide ships a native memory-snapshot API: capture the bare post-load HEAP
+  // once per VM, then restore it on later commands to skip the CPython bring-up.
+  // The blob is keyed by Pyodide's own build id (restore throws on mismatch), so
+  // a stale snapshot is detected and regenerated. Everything here is best-effort:
+  // any failure falls back to a normal cold load, byte-identical to before.
+  const snapshotPath = `${packageCacheDir}/agent-os-pyodide-snapshot.bin`;
+  const baseLoadOptions = {
     indexURL: indexPath,
     lockFileContents,
     packageBaseUrl: bundledPackageBaseUrl,
@@ -2031,23 +2188,58 @@ try {
     env: buildPythonRuntimeEnv(),
     stdout: writePyodideStdout,
     stderr: (message) => writeStream(process.stderr, message),
-  }).catch((error) => {
-    throw wrapPythonStartupError(
-      'Pyodide bootstrap',
-      {
-        indexPath,
-        indexUrl,
-        packageBaseUrl,
-        bundledPackageBaseUrl,
-        packageCacheDir,
-        pyodideModuleUrl,
-      },
-      error,
-    );
-  });
+  };
+  emitWarmupStage('before-load-pyodide');
+  const loadPyodideStarted = realPerformance.now();
+  let pyodide = null;
+  let snapshotBytes = null;
+  try {
+    snapshotBytes = readFileSync(snapshotPath);
+  } catch {
+    snapshotBytes = null; // first command on this VM: no snapshot yet
+  }
+  if (snapshotBytes != null) {
+    try {
+      pyodide = await loadPyodide({ ...baseLoadOptions, _loadSnapshot: snapshotBytes });
+      emitWarmupStage('pyodide-snapshot-restored');
+    } catch {
+      pyodide = null; // stale (build-id mismatch) or corrupt: regenerate below
+    }
+  }
+  let shouldCaptureSnapshot = false;
+  if (pyodide == null) {
+    pyodide = await loadPyodide({ ...baseLoadOptions, _makeSnapshot: true }).catch((error) => {
+      throw wrapPythonStartupError(
+        'Pyodide bootstrap',
+        {
+          indexPath,
+          indexUrl,
+          packageBaseUrl,
+          bundledPackageBaseUrl,
+          packageCacheDir,
+          pyodideModuleUrl,
+        },
+        error,
+      );
+    });
+    shouldCaptureSnapshot = true;
+  }
   restorePyodideShellCompat();
   emitWarmupStage('after-load-pyodide');
   const loadPyodideMs = realPerformance.now() - loadPyodideStarted;
+  // Capture the BARE interpreter snapshot now, BEFORE the installPython* wiring
+  // below registers Pyodide hiwire JS references (which make makeMemorySnapshot
+  // fail with "Unexpected hiwire entry"). Best-effort: a failure here just means
+  // later commands cold-load as before.
+  if (shouldCaptureSnapshot && typeof pyodide.makeMemorySnapshot === 'function') {
+    try {
+      const snapshot = pyodide.makeMemorySnapshot();
+      writeFileSync(snapshotPath, Buffer.from(snapshot.buffer ?? snapshot));
+      emitWarmupStage('pyodide-snapshot-saved');
+    } catch {
+      // best-effort: run this command normally without saving a snapshot
+    }
+  }
   let packageLoadMs = 0;
 
   installPythonStdin(pyodide);
@@ -2106,7 +2298,7 @@ try {
           }
           return buffer.length;
         },
-        isatty: false,
+        isatty: true,
       });
     } catch (error) {
       // Fall back to loadPyodide config.
@@ -2124,7 +2316,7 @@ try {
           }
           return buffer.length;
         },
-        isatty: false,
+        isatty: true,
       });
     } catch (error) {
       // Fall back.
@@ -2140,8 +2332,15 @@ try {
     packageCount: preloadPackages.length,
     source,
   });
-  const code = resolvePythonSource(pyodide);
-  await pyodide.runPythonAsync(code);
+  if (WARM_WORKER_ENABLED) {
+    // Resident interpreter: run commands from the command pipe until shutdown.
+    // (The first command paid the loadPyodide cost above; later commands reuse
+    // this warm interpreter and its installed packages.)
+    await runPythonWorkerLoop(pyodide);
+  } else {
+    const code = resolvePythonSource(pyodide);
+    await pyodide.runPythonAsync(code);
+  }
   }
 } catch (error) {
   writeStream(process.stderr, formatError(error));
