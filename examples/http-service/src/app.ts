@@ -145,7 +145,12 @@ app.post("/toolbox/process/execute", async (c) => {
 
   return c.json({
     exitCode: result.exitCode,
+    // `result` keeps the legacy Daytona single-field shape for compatibility.
     result: result.exitCode === 0 ? result.stdout : result.stderr || result.stdout,
+    // Unmerged streams so callers do not lose stdout when a command exits
+    // non-zero (the collapse above drops it whenever stderr is non-empty).
+    stdout: result.stdout,
+    stderr: result.stderr,
     fsChanges: changes.length > 0 ? changes : undefined,
     capturedFiles: capturedFiles.length > 0 ? capturedFiles : undefined,
     hasUnsyncedChanges: hasUnsyncedChanges || undefined,
@@ -299,7 +304,11 @@ async function executeAndCallback(
 
     resultPayload = {
       exitCode: result.exitCode,
+      // `result` keeps the legacy Daytona single-field shape; stdout/stderr are
+      // the unmerged streams so stdout is not lost on a non-zero exit.
       result: result.exitCode === 0 ? result.stdout : result.stderr || result.stdout,
+      stdout: result.stdout,
+      stderr: result.stderr,
       fsChanges: changes.length > 0 ? changes : undefined,
       capturedFiles: capturedFiles.length > 0 ? capturedFiles : undefined,
       hasUnsyncedChanges: hasUnsyncedChanges || undefined,
