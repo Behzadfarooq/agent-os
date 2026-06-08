@@ -2051,21 +2051,49 @@ function applyPerCommandContext(pyodide, frame) {
   );
 }
 
-// Flush Python's buffered stdout/stderr at a command boundary. The resident
-// interpreter never exits, so Python's normal end-of-run flush does not happen
-// between commands. Pyodide flushes on a SUCCESSFUL run, but an unhandled
-// exception propagates out before that flush, so output printed before the
-// exception would otherwise be lost (not bled) instead of delivered.
-function flushResidentPythonStreams(pyodide) {
+// Run guest Python in a FRESH namespace, catching any guest exception inside
+// Python rather than letting it propagate to Pyodide's JS runPythonAsync
+// wrapper. That wrapper only flushes the guest's buffered stdout/stderr at the
+// end of a SUCCESSFUL eval and discards it when an exception reaches the JS
+// layer (sys.stdout.flush() and isatty do not reach that buffer). By catching
+// the error in Python, the OUTER runPythonAsync below succeeds, so Pyodide runs
+// its normal end-of-run flush and the guest's output is delivered even on
+// failure. This also recovers the real exit code from sys.exit(N).
+// Returns { exitCode, errorText } where errorText is the Python traceback (or
+// the SystemExit message) to write to stderr, or null on success.
+async function runGuestPythonCommand(pyodide, code) {
+  pyodide.globals.set('_aos_user_code', code);
+  // _pyodide._base.eval_code_async is what runPythonAsync uses internally, so
+  // it is already loaded; importing it here does not pull in js/pyodide_js.
+  const resultProxy = await pyodide.runPythonAsync(
+    'from _pyodide._base import eval_code_async as _aos_eval\n' +
+      'import traceback as _aos_tb\n' +
+      '_aos_user_globals = dict()\n' +
+      'async def _aos_run_user():\n' +
+      '    try:\n' +
+      '        await _aos_eval(_aos_user_code, globals=_aos_user_globals)\n' +
+      '    except SystemExit as _aos_e:\n' +
+      '        _aos_code = _aos_e.code\n' +
+      '        if _aos_code is None:\n' +
+      '            return [0, None]\n' +
+      '        if isinstance(_aos_code, int):\n' +
+      '            return [_aos_code, None]\n' +
+      '        return [1, str(_aos_code) + "\\n"]\n' +
+      '    except BaseException:\n' +
+      '        return [1, _aos_tb.format_exc()]\n' +
+      '    return [0, None]\n' +
+      'await _aos_run_user()',
+  );
+  let exitCode = 0;
+  let errorText = null;
   try {
-    pyodide.runPython(
-      'import sys as _aos_flush_sys\n' +
-        '_aos_flush_sys.stdout.flush()\n' +
-        '_aos_flush_sys.stderr.flush()\n',
-    );
-  } catch {
-    // Best-effort: never let a flush failure break the worker loop.
+    const result = resultProxy.toJs();
+    exitCode = typeof result?.[0] === 'number' ? result[0] : 1;
+    errorText = typeof result?.[1] === 'string' ? result[1] : null;
+  } finally {
+    resultProxy?.destroy?.();
   }
+  return { exitCode, errorText };
 }
 
 // Keep ONE Pyodide interpreter alive and run each command frame in a FRESH user
@@ -2097,26 +2125,18 @@ async function runPythonWorkerLoop(pyodide) {
       continue;
     }
     let exitCode = 0;
-    let namespace = null;
     try {
       applyPerCommandContext(pyodide, frame);
       const code = resolveFrameSource(pyodide, frame);
-      namespace = pyodide.runPython('dict()');
-      await pyodide.runPythonAsync(code, { globals: namespace });
+      const result = await runGuestPythonCommand(pyodide, code);
+      if (result.errorText != null) {
+        writeStream(process.stderr, result.errorText);
+      }
+      exitCode = result.exitCode;
     } catch (error) {
-      // Deliver any output the command printed before it raised, before
-      // appending the framework's error text, so pre-exception stdout is not
-      // lost (the resident interpreter never exits to flush it).
-      flushResidentPythonStreams(pyodide);
+      // The wrapper itself failed (not a guest error, which is captured above).
       writeStream(process.stderr, formatError(error));
       exitCode = 1;
-    } finally {
-      flushResidentPythonStreams(pyodide);
-      try {
-        namespace?.destroy?.();
-      } catch {
-        // ignore namespace teardown errors
-      }
     }
     emitDone(frame.requestId, exitCode);
   }
@@ -2298,7 +2318,7 @@ try {
           }
           return buffer.length;
         },
-        isatty: true,
+        isatty: false,
       });
     } catch (error) {
       // Fall back to loadPyodide config.
@@ -2316,7 +2336,7 @@ try {
           }
           return buffer.length;
         },
-        isatty: true,
+        isatty: false,
       });
     } catch (error) {
       // Fall back.
@@ -2339,7 +2359,11 @@ try {
     await runPythonWorkerLoop(pyodide);
   } else {
     const code = resolvePythonSource(pyodide);
-    await pyodide.runPythonAsync(code);
+    const result = await runGuestPythonCommand(pyodide, code);
+    if (result.errorText != null) {
+      writeStream(process.stderr, result.errorText);
+    }
+    process.exitCode = result.exitCode;
   }
   }
 } catch (error) {
