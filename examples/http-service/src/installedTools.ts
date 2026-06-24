@@ -15,12 +15,15 @@
  */
 
 import common from "@rivet-dev/agent-os-common";
+import curl from "@rivet-dev/agent-os-curl";
 import fd from "@rivet-dev/agent-os-fd";
 import file from "@rivet-dev/agent-os-file";
+import git from "@rivet-dev/agent-os-git";
 import jq from "@rivet-dev/agent-os-jq";
 import ripgrep from "@rivet-dev/agent-os-ripgrep";
 import tree from "@rivet-dev/agent-os-tree";
 import unzip from "@rivet-dev/agent-os-unzip";
+import wget from "@rivet-dev/agent-os-wget";
 import yq from "@rivet-dev/agent-os-yq";
 
 // ---------------------------------------------------------------------------
@@ -31,9 +34,18 @@ import yq from "@rivet-dev/agent-os-yq";
  * `common` bundles coreutils + sed + grep + gawk + findutils + diffutils +
  * tar + gzip — so wc/find/ls/cat etc. operate on agent-written files
  * natively on the persistent FS (no per-command file staging needed).
+ *
+ * curl/git/wget are `permissionTier: "full"` commands. They only run when the
+ * session is booted with an explicit permission policy AND a host
+ * `moduleAccessCwd` (see sessions.ts). Without that wiring the shell resolves a
+ * base-FS command stub but the WASM module never loads, so exec fails with
+ * "failed to execute command '<cmd>': Bad address (os error 21)".
  */
 export const LOADED_SOFTWARE = [
   common,
+  curl,
+  git,
+  wget,
   jq,
   ripgrep,
   tree,

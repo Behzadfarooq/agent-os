@@ -9,8 +9,18 @@
  * Sessions are keyed by ID and auto-cleaned (VM disposed) after inactivity.
  */
 
+import { resolve } from "node:path";
 import { AgentOs } from "@rivet-dev/agent-os-core";
 import { LOADED_SOFTWARE } from "./installedTools.js";
+
+/**
+ * Host directory whose node_modules the VM uses to resolve `permissionTier:
+ * "full"` command modules (curl/git/wget). Points at this service's package
+ * root (examples/http-service), which depends on the @rivet-dev/agent-os-*
+ * command packages. NOTE: verify this resolves to the dir holding the deployed
+ * node_modules in the built image before trusting it in production.
+ */
+const MODULE_ACCESS_CWD = resolve(import.meta.dirname, "..");
 
 // Bound memory so the container can't OOM. Each session holds a full agent-os
 // VM + a native sidecar subprocess (hundreds of MB), so an UNBOUNDED Map of
@@ -101,7 +111,21 @@ export async function createSession(sessionId: string): Promise<Session> {
   const boot = (async () => {
     // Make room BEFORE booting so resident VMs never transiently exceed the cap.
     evictToCap();
-    const vm = await AgentOs.create({ software: LOADED_SOFTWARE });
+    // Full-tier commands (curl/git/wget) require an explicit permission policy
+    // AND a host moduleAccessCwd; the native sidecar otherwise defaults to deny
+    // and full-tier command modules don't resolve (exec → "Bad address"). The
+    // policy grants network (curl/wget) plus fs/childProcess/process/env.
+    const vm = await AgentOs.create({
+      software: LOADED_SOFTWARE,
+      permissions: {
+        fs: "allow",
+        network: "allow",
+        childProcess: "allow",
+        process: "allow",
+        env: "allow",
+      },
+      moduleAccessCwd: MODULE_ACCESS_CWD,
+    });
     // Ensure the canonical project dir exists so it's usable as a default cwd
     // before any file is written into it.
     try {
